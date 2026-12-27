@@ -95,6 +95,19 @@ async fn cursor_signature(config: &Path, payload: &str) -> String {
         .to_owned()
 }
 
+fn change_document(config: &Path, action: &str, source: &str, root: &str) -> Value {
+    let args = [
+        "writer",
+        "document",
+        action,
+        "--source",
+        source,
+        "--root-id",
+        root,
+    ];
+    super::hosts::command(config, &args)
+}
+
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
@@ -127,6 +140,30 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         "list_filters debug real-path cost: {}",
         counts["metadata"]["telemetry"]
     );
+    for url in ["test://shared", "test://missing"] {
+        let refused = super::hosts::host_command(&config)
+            .args(["writer", "document", "hide", "--url", url])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("document_url_not_unique"),
+            "{}",
+            report(&refused)
+        );
+    }
+    let change = |action| change_document(&config, action, "allowed", "r7");
+    assert_eq!(change("hide")["changed"], true);
+    assert_eq!(change("hide")["changed"], false);
+    let filters = body(client.call("list_filters", json!({})));
+    assert_eq!(filters["projects"]["values"][0]["count"], 7);
+    let first = body(client.call(
+        "search",
+        json!({"order":"updated_at","limit":1,"output":"metadata"}),
+    ));
+    assert_eq!(first["hits"][0]["root_id"], "r6");
+    assert_eq!(change("show")["changed"], true);
+    assert_eq!(change("show")["changed"], false);
     let listing = body(client.call(
         "search",
         json!({"order":"updated_at","limit":75,"output":"metadata"}),
@@ -453,9 +490,20 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     for chunk in fyrr_writer::chunk::chunks(&hidden_text) {
         root.embedding.insert_both(chunk, vector.clone());
     }
+    change_document(&config, "hide", "allowed", changed_root);
     sync_fixture(&config);
     success(&config, &["writer", "commit"]);
+    assert!(!super::hosts::hidden_rows(&config).await.is_empty());
+    success(&config, &["writer", "maintain"]);
+    assert!(!super::hosts::hidden_rows(&config).await.is_empty());
     let mut fresh = Mcp::open(&config);
+    let withdrawn = body(fresh.call(
+        "fetch",
+        json!({"source_id":"allowed","root_id":changed_root,"window":window}),
+    ));
+    assert_eq!(withdrawn["documents"], json!([]));
+    assert_eq!(withdrawn["document_changed"], false);
+    change_document(&config, "show", "allowed", changed_root);
     error(
         fresh.call("fetch", json!({"cursor":cursor})),
         "stale_cursor",
@@ -553,7 +601,7 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     );
     drop(compact);
     // The ChatGPT profile on stdio: an id from search fetches the document's
-    // first page of text, cut at a character; denied, unknown and malformed
+    // matching passage. Denied, unknown and malformed
     // ids are refused alike.
     use fyrr_core::mcp::chatgpt::{document_id, tools_list};
     let chatgpt_cfg = root.join("chatgpt.toml");
@@ -565,7 +613,15 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     root.embedding
         .insert_both("αβγδ exactneedle", root.embedding.vector("fixture query"));
     let found = body(chatgpt.call("search", json!({"query":"αβγδ exactneedle"})));
-    let split = document_id("allowed", "split");
+    let split = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["title"] == "split")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(split, document_id("allowed", "split"));
     assert!(
         found["results"]
             .as_array()
@@ -576,7 +632,7 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let document = body(chatgpt.call("fetch", json!({"id": split})));
     let fetched = document["text"].as_str().unwrap();
     assert!(!fetched.is_empty() && fetched.len() <= 64 * 1024);
-    assert!("αβγδ exactneedle ".repeat(10000).starts_with(fetched));
+    assert!("αβγδ exactneedle ".repeat(10000).contains(fetched));
     assert_eq!(document["metadata"]["truncated"], true);
     assert!(document.get("url").is_none(), "{document}");
     let visible = body(chatgpt.call("fetch", json!({"id": document_id("allowed", "restricted")})));
@@ -1201,6 +1257,118 @@ async fn phrase_rows(positions: bool, vectors: bool) -> (PathBuf, FixtureRoot, W
     (config, root, writer)
 }
 
+#[tokio::test]
+#[ignore = "real HTTP and stdio readers on local storage; scripts/ci"]
+async fn tools_mcp_revisions_on_storage() {
+    const MODERN: &str = "2026-07-28";
+    const VERSIONS: [&str; 4] = [MODERN, "2025-11-25", "2025-06-18", "2025-03-26"];
+    let (config, root, _writer) = phrase_rows(true, true).await;
+    let reader = Reader::start_http(&config, &root).await;
+    let golden: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/mcp/tools-list.json")).unwrap();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion":MODERN,
+        "io.modelcontextprotocol/clientCapabilities":{},
+        "io.modelcontextprotocol/clientInfo":{"name":"fyrr-tests","version":"1"}
+    });
+    let server = json!({"name":"fyrr","version":env!("CARGO_PKG_VERSION")});
+    let http = async |version: &str, message: &Value, key| {
+        let mut request = reader
+            .client
+            .post(format!("{}/mcp", reader.base))
+            .bearer_auth(secret(key))
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", version);
+        if version == MODERN {
+            request = request.header("Mcp-Method", message["method"].as_str().unwrap());
+            if let Some(name) = message["params"]["name"].as_str() {
+                request = request.header("Mcp-Name", name);
+            }
+        }
+        let response = request.json(message).send().await.unwrap();
+        assert!(response.headers().get("Mcp-Session-Id").is_none());
+        let status = response.status().as_u16();
+        let cache = response.headers().get("cache-control").cloned();
+        let reply = response.json::<Value>().await.unwrap();
+        if status == 200 && version == MODERN {
+            assert_eq!(cache.unwrap(), "no-store");
+        }
+        (status, reply)
+    };
+    for version in VERSIONS {
+        let modern = version == MODERN;
+        let mut params = json!({});
+        let mut expected = golden.clone();
+        if modern {
+            params["_meta"] = meta.clone();
+            expected["resultType"] = json!("complete");
+            expected["ttlMs"] = json!(0);
+            expected["cacheScope"] = json!("private");
+            expected["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server});
+        }
+        // The first HTTP request can list tools without a probe or handshake.
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":params});
+        let (status, reply) = http(version, &list, READ_KEY).await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["result"], expected);
+        let mut stdio = Mcp::connect(
+            Command::new(crate::common::binary())
+                .arg("--config")
+                .arg(&config)
+                .args(["reader", "serve"]),
+            None,
+        );
+        if modern {
+            let discover =
+                json!({"jsonrpc":"2.0","id":2,"method":"server/discover","params":params});
+            stdio.send(discover.clone());
+            let info = stdio.read();
+            assert_eq!(
+                http(version, &discover, READ_KEY).await,
+                (200, info.clone())
+            );
+            assert_eq!(info["result"]["supportedVersions"], json!(VERSIONS));
+            assert_eq!(info["result"]["capabilities"]["tools"], json!({}));
+            for field in ["resultType", "ttlMs", "cacheScope", "_meta"] {
+                assert_eq!(info["result"][field], expected[field]);
+            }
+        } else {
+            stdio.initialize(version);
+        }
+        stdio.send(list.clone());
+        assert_eq!(stdio.read()["result"], expected);
+        params["name"] = json!("search");
+        params["arguments"] = json!({"query":"alpha","output":"metadata"});
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":params});
+        stdio.send(call.clone());
+        let (status, response) = http(version, &call, READ_KEY).await;
+        assert_eq!(status, 200, "{response}");
+        for reply in [stdio.read(), response] {
+            let result = &reply["result"];
+            assert_eq!(
+                result.get("resultType"),
+                expected.get("resultType"),
+                "{reply}"
+            );
+            assert_eq!(result.get("_meta"), expected.get("_meta"));
+            assert!(!body(result.clone())["hits"].as_array().unwrap().is_empty());
+        }
+        if modern {
+            let bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}});
+            stdio.send(bare.clone());
+            assert_eq!(stdio.read()["error"]["code"], -32602);
+            assert_eq!(http(version, &bare, READ_KEY).await.0, 400);
+            let (status, bad) = http("2025-11-25", &list, READ_KEY).await;
+            assert_eq!(status, 400);
+            assert_eq!(bad["error"]["code"], -32020);
+            let (status, denied) = http(version, &list, WRITE_KEY).await;
+            assert_eq!(status, 403);
+            assert!(denied.get("result").is_none());
+        }
+        stdio.finish(false);
+    }
+}
+
 async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
     let (config, root, writer) = phrase_rows(positions, true).await;
     let reader = Reader::start_http(&config, &root).await;
@@ -1239,6 +1407,8 @@ async fn change_policy(
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn tools_vectorless_publication_on_storage() {
     let (config, root, writer) = phrase_rows(true, false).await;
+    let original = super::hosts::publication(&config).await.1.publication_id;
+    change_document(&config, "hide", "_api", "e");
     let supplied = json!({"upserts":[{"id":"a","text":"alpha","vector":vector(0,1024)}]});
     // A client supplying every vector can still create a separate vector namespace.
     assert_eq!(
@@ -1256,7 +1426,12 @@ async fn tools_vectorless_publication_on_storage() {
             .0,
         200
     );
+    assert!(super::hosts::hidden_rows(&config).await.is_empty());
     drop(writer);
+    super::hosts::command(&config, &["writer", "restore", &original]);
+    assert_eq!(super::hosts::hidden_rows(&config).await.len(), 1);
+    let restored = super::hosts::command(&config, &["reader", "search", "alpha"]);
+    assert_eq!(restored["hits"].as_array().unwrap().len(), 3);
     let maintained = super::hosts::host_command(&config)
         .args(["writer", "maintain"])
         .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
@@ -1267,6 +1442,7 @@ async fn tools_vectorless_publication_on_storage() {
         super::hosts::command(&config, &["writer", "verify"])["verified"],
         true
     );
+    assert_eq!(super::hosts::hidden_rows(&config).await.len(), 1);
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     let dataset = lance::Dataset::open(&fyrr_storage::dataset_uri(&loaded))
         .await
@@ -1354,8 +1530,69 @@ async fn tools_vectorless_publication_on_storage() {
             "{args}"
         );
     }
+    let change = |action| change_document(&config, action, "_api", "a");
+    assert_eq!(change("hide")["schema_version"], "7.0");
+    let (status, result) = reader
+        .post(
+            &key,
+            "dense-fixture/query",
+            &json!({"query":"alpha","consistency":"strong"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["hits"].as_array().unwrap().len(), 2);
+    assert!(
+        result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["root_id"] != "a")
+    );
+    let counted = body(client.call("aggregate", json!({"aggregations":[{"op":"count"}]})));
+    assert_eq!(counted["groups"][0]["values"][0], 2);
+    assert_eq!(change("show")["schema_version"], "7.0");
+    assert_eq!(
+        change_document(&config, "show", "_api", "e")["schema_version"],
+        "6.0"
+    );
+    // A pin without matching addresses still checks all keys, including quotes.
+    change_policy(&config, |policy| {
+        policy.schema_version = fyrr_core::SchemaVersion::new(7, 0);
+        policy.hidden_documents = (0..fyrr_core::publication::PolicyArtifact::MAX_HIDDEN_DOCUMENTS)
+            .map(|n| fyrr_core::mcp::DocumentKey {
+                source_id: "_api".into(),
+                root_id: if n == 0 {
+                    "e".into()
+                } else {
+                    format!("článek '{n}'")
+                },
+            })
+            .collect();
+    })
+    .await;
+    let refused = super::hosts::host_command(&config)
+        .args(["writer", "document", "hide", "--source=_api", "--root-id=a"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("hidden_documents_full"));
+    let without_e = || {
+        let result = super::hosts::command(&config, &["reader", "search", "alpha"]);
+        assert_eq!(result["hits"], cli["hits"]);
+    };
+    without_e();
+    change_policy(&config, |policy| {
+        policy.hidden_rows = Some(fyrr_core::publication::HiddenRows {
+            dataset_version: manifest.lance_version + 1,
+            ranges: Vec::new(),
+        });
+    })
+    .await;
+    without_e();
     // A policy-only withdrawal takes effect on the next strong read.
     change_policy(&config, |policy| {
+        policy.hidden_documents.clear();
+        policy.hidden_rows = None;
+        policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
         policy.retired_sources.insert(
             "_api".into(),
             fyrr_core::publication::RetiredSource {
@@ -1419,7 +1656,13 @@ async fn tools_vectorless_publication_on_storage() {
             .json(&json!({"query":"alpha","consistency":"strong"}))
             .send()
     };
-    assert_eq!(query().await.unwrap().status(), 200);
+    let hits = async || query().await.unwrap().json::<Value>().await.unwrap()["hits"].clone();
+    assert_eq!(hits().await[0]["root_id"], "a");
+    let change = |action| change_document(&config, action, "_api", "a");
+    assert_eq!(change("hide")["schema_version"], "7.0");
+    assert_eq!(hits().await, json!([]));
+    assert_eq!(change("show")["schema_version"], "5.0");
+    assert_eq!(hits().await[0]["root_id"], "a");
     change_policy(&config, |policy| {
         policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
         policy.settings.embedding = None;

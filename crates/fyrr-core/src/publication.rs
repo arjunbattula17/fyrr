@@ -267,6 +267,14 @@ pub struct PolicyArtifact {
     /// rejects their envelopes. An entry is never removed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired_sources: BTreeMap<String, RetiredSource>,
+    /// Denied across all revisions. Only the separate 7.x schema carries this set.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(skip)]
+    pub hidden_documents: BTreeSet<crate::mcp::DocumentKey>,
+    /// Complete withdrawal mask for one native version. Other pins resolve keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub hidden_rows: Option<HiddenRows>,
     /// The namespace is frozen: API writes and connector syncs are refused
     /// while it stays readable. An envelope that was prepared before the
     /// switch is still committed.
@@ -285,10 +293,67 @@ pub struct RetiredSource {
     pub purged_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HiddenRows {
+    pub dataset_version: u64,
+    /// Sorted, disjoint, nonadjacent [start, end) row ID ranges.
+    pub ranges: Vec<[u64; 2]>,
+}
+
+impl HiddenRows {
+    pub const MAX_RANGES: usize = 65_536;
+    // Bound the bitmap built from even a tiny serialized policy.
+    pub const MAX_ROWS: u64 = 64_000_000;
+
+    fn valid(&self) -> bool {
+        if self.dataset_version == 0 || self.ranges.len() > Self::MAX_RANGES {
+            return false;
+        }
+        let mut previous = None;
+        let mut remaining = Self::MAX_ROWS;
+        for &[start, end] in &self.ranges {
+            if previous.is_some_and(|last| start <= last) || start >= end || end - start > remaining
+            {
+                return false;
+            }
+            remaining -= end - start;
+            previous = Some(end);
+        }
+        true
+    }
+}
+
+impl PolicyArtifact {
+    pub fn hidden_at(&self, version: u64) -> Option<&[[u64; 2]]> {
+        self.hidden_rows
+            .as_ref()
+            .filter(|rows| rows.dataset_version == version)
+            .map(|rows| rows.ranges.as_slice())
+    }
+
+    pub const VECTORLESS_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
+    pub const HIDDEN_VERSION: SchemaVersion = SchemaVersion::new(7, 0);
+    pub const MAX_HIDDEN_DOCUMENTS: usize = 64;
+
+    pub fn publication_version(&self) -> SchemaVersion {
+        if !self.hidden_documents.is_empty() {
+            Self::HIDDEN_VERSION
+        } else if self.settings.embedding.is_none() {
+            Self::VECTORLESS_VERSION
+        } else {
+            Self::VERSION
+        }
+    }
+}
+
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
-    const VECTORLESS_VERSION: Option<SchemaVersion> = Some(SchemaVersion::new(6, 0));
+    const VERSIONS: &'static [SchemaVersion] = &[
+        Self::VERSION,
+        Self::VECTORLESS_VERSION,
+        Self::HIDDEN_VERSION,
+    ];
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
     const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
@@ -314,7 +379,22 @@ impl Contract for PolicyArtifact {
                 return Err("retired_sources: purged before retired".into());
             }
         }
-        self.settings.validate_stored::<Self>(self.schema_version)?;
+        if self.schema_version.major != self.publication_version().major {
+            return Err("policy major does not match embedding and hidden documents".into());
+        }
+        if self.hidden_documents.len() > Self::MAX_HIDDEN_DOCUMENTS {
+            return Err("too many hidden documents".into());
+        }
+        if let Some(rows) = &self.hidden_rows
+            && (self.hidden_documents.is_empty() || !rows.valid())
+        {
+            return Err("invalid hidden row mask".into());
+        }
+        for key in &self.hidden_documents {
+            check_id("hidden_documents.source_id", &key.source_id)?;
+            check_id("hidden_documents.root_id", &key.root_id)?;
+        }
+        self.settings.validate()?;
         for (source, tokens) in &self.fixed_grants {
             check_id("fixed_grants.source", source)?;
             if tokens
@@ -704,10 +784,14 @@ impl Lease {
     }
 }
 
+impl ContentManifest {
+    pub const VECTORLESS_VERSION: SchemaVersion = SchemaVersion::new(7, 0);
+}
+
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
-    const VECTORLESS_VERSION: Option<SchemaVersion> = Some(SchemaVersion::new(7, 0));
+    const VERSIONS: &'static [SchemaVersion] = &[Self::VERSION, Self::VECTORLESS_VERSION];
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
     const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;

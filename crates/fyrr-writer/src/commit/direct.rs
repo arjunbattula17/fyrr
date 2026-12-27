@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 /// How long the writes to a namespace wait before they are tried again when
 /// their publication failed or another holds the lease.
-const RETRY: Duration = Duration::from_millis(500);
+pub(crate) const RETRY: Duration = Duration::from_millis(500);
 /// How long a process publishes to a namespace with no gap of [`GAP`], and
 /// holds its lease for writes that the committer does not come to.
 pub(crate) const TURN: Duration = Duration::from_secs(10);
@@ -1094,6 +1094,8 @@ pub(crate) mod tests {
             fixed_grants: Default::default(),
             row_acl_sequence: None,
             retired_sources: Default::default(),
+            hidden_documents: Default::default(),
+            hidden_rows: None,
             read_only: false,
             schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
             namespace: "direct".into(),
@@ -1216,6 +1218,8 @@ pub(crate) mod tests {
             fixed_grants: Default::default(),
             row_acl_sequence: None,
             retired_sources: Default::default(),
+            hidden_documents: Default::default(),
+            hidden_rows: None,
             read_only: false,
             schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
             namespace: "sources".into(),

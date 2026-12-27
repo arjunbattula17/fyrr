@@ -19,23 +19,28 @@ from .config import ID, Scope, Settings
 _PARENT = {"$expand": "parentSection"}
 
 
-def _metadata(page, section: str) -> tuple[str, str, datetime]:
+def _metadata(page, section: str) -> tuple[str, str, datetime | None, bool]:
     try:
+        if not isinstance(page, dict) or page.keys() & {"error", "partial", "truncated"}:
+            raise ValueError
+        parent = (page.get("parentSection") or {}).get("id")
+        identity = page["id"]
+        title = "" if page.get("title") is None else page["title"]
+        modified = page.get("lastModifiedDateTime")
+        if modified is not None:
+            modified = datetime.fromisoformat(modified)
+            if modified.tzinfo is None:
+                raise ValueError
+            modified = modified.astimezone(UTC)
         if (
-            not isinstance(page, dict)
-            or page.keys() & {"error", "partial", "truncated"}
-            or page["parentSection"]["id"] != section
+            parent not in (None, section)
+            or not re.fullmatch(ID, identity)
+            or not isinstance(title, str)
         ):
             raise ValueError
-        identity = page["id"]
-        title = page["title"]
-        modified = datetime.fromisoformat(page["lastModifiedDateTime"])
-        if not re.fullmatch(ID, identity) or not isinstance(title, str) or modified.tzinfo is None:
-            raise ValueError
-        modified = modified.astimezone(UTC)
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         raise ValueError("onenote_page_invalid") from None
-    return identity, title, modified
+    return identity, title, modified, parent is not None
 
 
 class _Page(HTMLParser):
@@ -101,13 +106,15 @@ class OneNote(GraphSnapshot[Scope]):
         with client(settings.api_endpoint, settings.headers()) as api:
             api.session.hooks["response"].append(_ignore_location)
             for page in pages(api, path, params=_PARENT):
-                identity, title, modified = _metadata(page, section)
+                identity, title, modified, placed = _metadata(page, section)
                 detail = f"{base}/pages/{quote(identity, safe='')}"
                 try:
+                    if not placed:
+                        raise ValueError("onenote_page_invalid")
                     body = _download(api, detail + "/content")
                     # The content endpoint is page-scoped. Reject a move or edit mid-read.
                     current = api.get(detail, params=_PARENT)
-                    if _metadata(current, section) != (identity, title, modified):
+                    if _metadata(current, section) != (identity, title, modified, True):
                         raise ValueError("onenote_page_changed")
                 except ValueError as error:
                     if getattr(error, "transient", False) or (

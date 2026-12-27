@@ -575,6 +575,103 @@ def test_a_quarantine_marker_does_not_replace_a_pending_delete(
     assert sent[0] == ("doc-a", "delete"), sent
 
 
+@pytest.mark.parametrize("permissions", ["fixed", "sync"])
+def test_widening_a_drive_to_text_uploads(
+    drive: FakeDrive, index: Index, permissions: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drive.put("native", PLAN, owner=ALICE)
+    drive.drive("shared", "Team", [ALICE])
+    csv = 'city,note\r\n東京,"two, lines\r\nŽluťoučký"\r\n'
+    note = "# Literal\n![image][ref]\n\n[ref]: data:keep"
+    drive.put("cities", csv.encode("utf-8-sig"), drive="shared", mime="text/csv", name="Our cities")
+    drive.put("note", note.encode(), owner=ALICE, mime="text/plain", shared_with=(BOB,))
+    assert set(index.sync(permissions)) == {"native"}
+    if permissions == "sync":
+        assert set(index.permissions()[0]) == {"native"}
+
+    # The old change tokens do not cover files last edited before the scope widened.
+    monkeypatch.setattr("fyrr_connectors._files.find_spec", lambda name: None)
+    types = ["gdoc", "csv", "txt"]
+    assert not index.sync(permissions, extensions=types)
+    if permissions == "sync":
+        assert not index.permissions(extensions=types)[0]
+    index.cursor = index.permission_cursor = None
+    changes = index.sync(permissions, extensions=types)
+    assert set(changes) == {"cities", "note"}
+    assert _exports(drive, "native") == 1
+    assert changes["cities"]["sections"] == [{"text": f"Our cities\n\n{csv}"}]
+    assert changes["note"]["sections"] == [{"text": f"note\n\n{note}"}]
+    for root, ext in (("cities", "csv"), ("note", "txt")):
+        assert changes[root]["metadata"]["source_type"] == f"google-drive-{ext}"
+        assert changes[root]["readers"] == ([] if permissions == "sync" else index.readers)
+        assert drive.paths().count(f"/drive/v3/files/{root}") == 2  # media and version
+    if permissions == "sync":
+        documents, grants = index.permissions(extensions=types)
+        assert not documents["cities"].readers
+        assert list(documents["cities"].containers) == ["shared"]
+        assert list(grants["shared"].readers) == [f"usr:{ALICE}"]
+        assert list(documents["note"].readers) == [f"usr:{ALICE}", f"usr:{BOB}"]
+        drive.unshare("note", f"p-{BOB}")
+        assert list(index.permissions(extensions=types)[0]["note"].readers) == [f"usr:{ALICE}"]
+        assert not index.sync(permissions, extensions=types)
+
+    drive.touch("cities", trashed=True)
+    drive.remove("note")
+    assert index.sync(permissions, extensions=types)["cities"]["op"] == "delete"
+    assert index.listing(permissions=permissions, extensions=types) == ["native"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"Jméno";"Město"\r\n"Novák; Jan";"Liberec"\r\n',
+        '"a"\t"b"',
+        '"a"|"b"',
+        '"a" ,"b"',
+    ],
+)
+def test_csv_keeps_quoted_text_across_delimiters(drive: FakeDrive, index: Index, text: str):
+    drive.put("table", text.encode(), owner=ALICE, mime="text/csv")
+    change = index.sync(extensions=["csv"])["table"]
+    assert change["sections"] == [{"text": f"table\n\n{text}"}]
+    assert not index.sync(extensions=["csv"])
+    assert drive.paths().count("/drive/v3/files/table") == 2
+
+
+@pytest.mark.parametrize(
+    ("ext", "mime", "empty", "malformed"),
+    [
+        ("csv", "text/csv", b';""; \r\n', b"valid,row\n\xff"),
+        ("csv", "application/csv", b',"", \r\n', b"a,b\n1,\xff"),
+        ("txt", "text/plain", b"\xef\xbb\xbf \t\r\n", b"\xf0\x9f\xa6"),
+    ],
+)
+def test_text_uploads_keep_the_last_revision_until_a_complete_empty_read(
+    drive: FakeDrive, index: Index, ext: str, mime: str, empty: bytes, malformed: bytes
+) -> None:
+    types = [ext]
+    limit = index.limits["document_max_bytes"]
+    body = b"x" * (limit - len(b"id\n\n") - 4) + "🦊".encode()
+    drive.put("id", body, owner=ALICE, mime=mime)
+    assert index.sync(extensions=types)["id"]["sections"][0]["text"].encode() == b"id\n\n" + body
+    published = index.revisions["id"]
+    for data in (body + b"x", b" " * (limit + 1), b"a\0b", b"PK\x03\x04", malformed):
+        drive.put("id", data)
+        assert index.sync(extensions=types)["id"]["sections"] == [{"text": "\0"}]
+        assert index.revisions["id"] == published and index.without_text == 0
+
+    drive.put("id", empty)
+    drive.fail(lambda path, params: params.get("alt") == "media", 403)
+    assert index.sync(extensions=types)["id"]["sections"] == [{"text": "\0"}]
+    assert index.revisions["id"] == published
+    drive.fail(lambda path, params: params.get("alt") == "media", 401)
+    with pytest.raises(ApiError, match="drive_api_401_"):
+        index.sync(extensions=types)
+    assert index.revisions["id"] == published
+    assert index.sync(extensions=types)["id"]["op"] == "delete"
+    assert index.without_text == 1
+
+
 def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, index: Index):
     import signal
     import subprocess
@@ -596,7 +693,10 @@ def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, i
         assert changes["next"]["sections"][0]["text"].endswith("Keep indexing.")
         worker.side_effect = None
         worker.return_value.returncode = 0
-        worker.return_value.stdout = b"Recovered."
+        worker.return_value.stdout = b""
+        with pytest.raises(ValueError, match="document_worker_failed"):
+            index.sync(extensions=["docx", "gdoc"])
+        worker.return_value.stdout = b'[[null,"Recovered."]]'
         assert set(index.sync(extensions=["docx", "gdoc"])) == {"slow"}
         if sys.platform.startswith("linux"):
             drive.put("cpu", word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
@@ -612,7 +712,7 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     drive.put("sheet", xlsx({"Team": [["Příliš", 42]]}), owner=ALICE, mime=MIME_TYPES["xlsx"])
     drive.put("slides", pptx([["First"], ["東京"]]), owner=ALICE, mime=MIME_TYPES["pptx"])
     drive.put("word", word("Žluťoučký 🦊"), owner=ALICE, mime=MIME_TYPES["docx"])
-    drive.put("manual", pdf(), owner=ALICE, mime=MIME_TYPES["pdf"])
+    drive.put("manual", pdf("First", "", "Document number 42"), owner=ALICE, mime=MIME_TYPES["pdf"])
     drive.put("broken", b"bad", owner=ALICE, mime=MIME_TYPES["docx"])
     assert Index().sync() == {}
     index = Index()
@@ -621,7 +721,12 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     assert "Příliš | 42" in changes["sheet"]["sections"][0]["text"]
     assert "First\n\n東京" in changes["slides"]["sections"][0]["text"]
     assert changes["word"]["sections"][0]["text"].endswith("Žluťoučký 🦊")
-    assert changes["manual"]["sections"][0]["text"].endswith("Document number 42")
+    first, third = changes["manual"]["sections"]
+    assert first["text"].endswith("[Page 1]\nFirst")
+    assert third == {
+        "text": "[Page 3]\nDocument number 42",
+        "location": {"kind": "page", "label": "Page 3", "index": 3},
+    }
     assert changes["manual"]["metadata"]["source_type"] == "google-drive-pdf"
     assert changes["broken"]["sections"] == [{"text": "\0"}]
     assert not _exports(drive, "sheet")

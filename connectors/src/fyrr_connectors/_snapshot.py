@@ -13,6 +13,8 @@ from time import monotonic
 from typing import Protocol, overload
 from uuid import uuid4
 
+from ._files import FORMATS, TEXT, file_sections, file_text
+from ._local_probe import SUBTITLES
 from .arrow import Delete, Metadata, Section, Upsert, _instant, rows_to_json
 from .connector import (
     Connector,
@@ -55,10 +57,10 @@ class _Entry:
     status: str | None = None
     updated_at: datetime | None = None
 
-    def _upsert(self, text: str, readers: tuple[str, ...], limit: int) -> Upsert:
+    def _metadata(self) -> Metadata:
         from .local_files import _fit
 
-        metadata = Metadata(
+        return Metadata(
             source_uri=self.source_uri,
             source_type=self.source_type,
             title=_fit(self.title),
@@ -67,6 +69,9 @@ class _Entry:
             # Hash the instant Arrow publishes, independent of the reading account's zone.
             updated_at=_instant("metadata.updated_at", self.updated_at),
         )
+
+    def _upsert(self, text: str, readers: tuple[str, ...], limit: int) -> Upsert:
+        metadata = self._metadata()
         text = self.title + "\n\n" + text if text else self.title
         digest = hashlib.sha256(
             json.dumps([asdict(metadata), sorted(readers)], default=str).encode()
@@ -114,7 +119,7 @@ class Document(_Entry):
         return change
 
 
-# Bump when decoding or document extraction changes.
+# Bump to force a new download. Page and heading labels follow the next edit.
 EXTRACTION_VERSION = "1"
 
 
@@ -167,22 +172,55 @@ class File(_Entry):
         return hashlib.sha256((digest + self.version).encode()).hexdigest()
 
     def render(
-        self, readers: tuple[str, ...], limits: Limits, *, legacy: bool = False
+        self,
+        readers: tuple[str, ...],
+        limits: Limits,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
+        listing: bool = False,
     ) -> Upsert | None:
-        from ._files import FORMATS, file_text
+        from .local_files import _CONTROLS, _subtitles
 
         limit = limits.document_max_bytes
         data = self.download(limit)
+        name = self.title.lower()
+        subtitles: list[Section] | None = None
         if data is None:
             text = "\0"
-        elif self.title.lower().endswith(FORMATS):
+        elif name.endswith(FORMATS):
+            revision = self.revision(data, readers, limits)
             try:
-                text = file_text(self.title, data, limit)
+                sections = (
+                    [Section(text=file_text(self.title, data, limit))]
+                    if legacy
+                    else file_sections(
+                        self.title,
+                        data,
+                        limit,
+                        title=self.title,
+                        allow_flat=listing or revision == published,
+                    )
+                )
             except (ValueError, OSError) as error:
                 raise RuntimeError("document_worker_failed") from error
+            if not sections:
+                return None
+            text = sections[0].text
+            if not legacy and text != "\0":
+                return Upsert(
+                    root_id=self.root_id,
+                    source_revision=revision,
+                    metadata=self._metadata(),
+                    sections=sections,
+                    readers=readers,
+                )
         else:
             try:
                 text = data.decode("utf-8-sig")
+                if name.endswith(tuple(SUBTITLES)):
+                    subtitles = _subtitles(text.translate(_CONTROLS), vtt=name.endswith(".vtt"))
+                    text = "\0" if subtitles is None else "".join(part.text for part in subtitles)
             except UnicodeDecodeError:
                 text = "\0"
         if not text.strip():
@@ -191,6 +229,10 @@ class File(_Entry):
         # A quarantine marker must never be usable as proof of readable content.
         if data is None or change.sections[0].text == "\0":
             return replace(change, source_revision="invalid:" + self.stamp(readers, limits))
+        if subtitles:
+            title = self.title.encode("utf-8", "replace").decode()
+            first = replace(subtitles[0], text=f"{title}\n\n{subtitles[0].text}")
+            change = replace(change, sections=[first, *subtitles[1:]])
         if legacy:
             # Until content migrates this root, both accounts must prove the old
             # digest of the rendered document and its listed version.
@@ -297,7 +339,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if indexed_only and doc.root_id not in known:
                 continue
             if not self._unchanged(doc, known):
-                change = self._document_change(doc)
+                change = self._document_change(doc, listing=True)
                 if change is None:
                     roots.remove(doc.root_id)
                 else:
@@ -334,14 +376,41 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         return doc.matches(known.get(doc.root_id, ""), self._fixed_readers, self.context.limits)
 
     @overload
-    def _document_change(self, doc: Document, *, legacy: bool = False) -> Upsert: ...
+    def _document_change(
+        self,
+        doc: Document,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
+        listing: bool = False,
+    ) -> Upsert: ...
 
     @overload
-    def _document_change(self, doc: File, *, legacy: bool = False) -> Upsert | None: ...
+    def _document_change(
+        self,
+        doc: File,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
+        listing: bool = False,
+    ) -> Upsert | None: ...
 
-    def _document_change(self, doc: Document | File, *, legacy: bool = False) -> Upsert | None:
+    def _document_change(
+        self,
+        doc: Document | File,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
+        listing: bool = False,
+    ) -> Upsert | None:
         if isinstance(doc, File):
-            change = doc.render(self._fixed_readers, self.context.limits, legacy=legacy)
+            change = doc.render(
+                self._fixed_readers,
+                self.context.limits,
+                legacy=legacy,
+                published=published,
+                listing=listing,
+            )
             if change is None:
                 if self._listing_blanks is not None:
                     self._listing_blanks.add(doc.root_id)
@@ -400,14 +469,10 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if self._unchanged(doc, known):
                 return None
             # A zero-byte replacement still needs a conditional read before deletion.
-            if (
-                doc.size == 0
-                and doc.root_id not in known
-                and doc.title.lower().endswith((".txt", ".md"))
-            ):
+            if doc.size == 0 and doc.root_id not in known and doc.title.lower().endswith(TEXT):
                 seen.remove(doc.root_id)
                 return None
-        change = self._document_change(doc)
+        change = self._document_change(doc, published=known.get(doc.root_id))
         if change is None:
             seen.remove(doc.root_id)
         elif known.get(doc.root_id) != change.source_revision:
@@ -535,7 +600,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         assert isinstance(self, FileScan)
         errors: tuple[type[Exception], ...] = (ValueError, *self._item_errors)
         try:
-            return self._document_change(doc)
+            return self._document_change(doc, published=self._known.get(doc.root_id))
         except errors as error:
             # Only a per-file failure can leave the rest of the scan intact.
             if getattr(error, "transient", False) or (

@@ -95,7 +95,7 @@ impl PreparedReader {
         self.current.granted = true;
         // An HTTP request has no rights before its subject is bound.
         if self.current.public {
-            self.public_admission().await?;
+            self.public_admission(rows).await?;
         } else if self.namespace.config.reader.http.is_some() && self.scope.principal().is_none() {
             return Err(AuthorizationUnavailable);
         }
@@ -159,14 +159,14 @@ impl PreparedReader {
         Ok(())
     }
 
-    async fn public_admission(&mut self) -> Result<()> {
+    async fn public_admission(&mut self, rows: bool) -> Result<()> {
         let admission = self
             .generation
             .public_rows
             .get_or_try_init(|| async {
                 let admission = self
                     .flight(None, self.mirror.for_current_request())
-                    .admit(self.policy.clone(), Self::api_predicate())
+                    .admit(self.policy.clone(), Self::api_predicate(), false)
                     .await?;
                 // Chains alone cannot prove the contents of a copied dataset.
                 if content_rows(&self.dataset).await != Some(admission.admitted) {
@@ -176,6 +176,16 @@ impl PreparedReader {
             })
             .await?
             .clone();
+        // The generation-wide mask proves that every content row belongs to
+        // the open API source. A withdrawal needs a mask keyed by policy too.
+        if !self.policy.hidden_documents.is_empty() {
+            self.rows = RowSelection::Pending;
+            return if rows {
+                self.build_rows().await
+            } else {
+                Ok(())
+            };
+        }
         self.bind(admission);
         self.settle_once().await;
         Ok(())
@@ -202,6 +212,10 @@ impl PreparedReader {
         // `grant` drops the previous mask: a cancelled build leaves no row
         // selected, and the next request that takes rows builds the mask again.
         self.grant()?;
+        self.build_rows().await
+    }
+
+    async fn build_rows(&mut self) -> Result<()> {
         let build_started = Instant::now();
         let (admission, built) = match self.admission_plan()? {
             AdmissionPlan::Cached(admission) => (admission, false),
@@ -229,12 +243,7 @@ impl PreparedReader {
 
         // Prepare the scan outside the mutex, then recheck for a worker
         // that finished or started one in the meantime.
-        let predicate = Self::predicate(
-            &self.namespace.config,
-            &self.identity,
-            &self.policy,
-            self.scope.principal(),
-        )?;
+        let predicate = self.row_predicate()?;
         let flight_mirror = self.mirror.for_current_request();
         let mut cache = self.lock_admissions()?;
         if let Some(admission) = cache.lookup(&key) {
@@ -245,7 +254,7 @@ impl PreparedReader {
                 .admission_flights
                 .join_or_start(key, &self.namespace.admission_cache, |guard| {
                     self.flight(Some(guard), flight_mirror)
-                        .admit(self.policy.clone(), predicate)
+                        .admit(self.policy.clone(), predicate, true)
                         .boxed()
                 });
         Ok(AdmissionPlan::Wait(shared))
@@ -296,7 +305,7 @@ impl PreparedReader {
         {
             return Ok(());
         }
-        if self.current.public {
+        if self.current.public && self.policy.hidden_documents.is_empty() {
             let started = Instant::now();
             if !matches!(self.settle_roots().await, Ok(true)) {
                 return Ok(());
@@ -497,7 +506,12 @@ impl PreparedReader {
         Ok(AuthorizationCacheKey {
             namespace: self.published().name().to_owned(),
             incarnation: self.manifest.incarnation.clone(),
-            subject: self.scope.http_key().cloned().unwrap_or(self.principal()?),
+            // Authenticated subjects always have a nonempty key.
+            subject: if self.current.public {
+                String::new()
+            } else {
+                self.scope.http_key().cloned().unwrap_or(self.principal()?)
+            },
             identity: self.head.identity.digest.clone(),
             identity_generation: self.head.identity.generation,
             policy: self.head.policy.digest.clone(),
@@ -653,7 +667,12 @@ struct AdmissionFlight {
 }
 
 impl AdmissionFlight {
-    async fn admit(self, policy: Arc<PolicyArtifact>, predicate: String) -> AdmissionResult {
+    async fn admit(
+        self,
+        policy: Arc<PolicyArtifact>,
+        predicate: String,
+        apply_hidden: bool,
+    ) -> AdmissionResult {
         let dataset = self
             .unmirrored
             .with_object_store_wrappers([Arc::new(self.mirror) as Arc<dyn WrappingObjectStore>]);
@@ -665,8 +684,15 @@ impl AdmissionFlight {
         };
         #[cfg(test)]
         self.test_hooks.admission_scan.wait_once().await;
-        let (mut eligible, admitted) =
+        let (mut eligible, mut admitted) =
             PreparedReader::admission_rows(&dataset, &predicate, &policy.retired_sources).await?;
+        let hidden = policy
+            .hidden_at(dataset.version().version)
+            .unwrap_or_default();
+        let withdraw = apply_hidden && !hidden.is_empty();
+        if withdraw {
+            eligible = eligible - row_masks::withdrawn(hidden);
+        }
         // Converts containers to runs where that is smaller; the rows are unchanged.
         eligible.optimize();
         let unindexed = PreparedReader::unindexed_rows(&eligible, |fragment| {
@@ -680,6 +706,9 @@ impl AdmissionFlight {
                 })
         })?;
         let eligible = Arc::new(RowAddrMask::from_allowed(eligible));
+        if withdraw {
+            admitted = eligible.max_len().ok_or(AuthorizationUnavailable)?;
+        }
         let admission = Arc::new(Admission {
             all_physical_rows_admitted: dense::all_physical_rows_admitted(
                 dataset.manifest(),
@@ -1298,17 +1327,40 @@ impl PreparedReader {
         format!("source_id = {}", sql(fyrr_core::connector::API_SOURCE_ID))
     }
 
-    pub(crate) fn admission_predicate(&self) -> Result<String> {
+    fn grant_predicate(&self) -> Result<String> {
         if self.current.public {
             self.check_public(&self.head)?;
             return Ok(Self::api_predicate());
         }
-        let predicate = Self::predicate(
+        Self::predicate(
             &self.namespace.config,
             &self.identity,
             &self.policy,
             self.scope.principal(),
-        )?;
+        )
+    }
+
+    pub(crate) fn hidden_rows(&self) -> &[[u64; 2]] {
+        self.policy
+            .hidden_at(self.manifest.lance_version)
+            .unwrap_or_default()
+    }
+
+    /// The native row addresses are only valid on their exact version. An
+    /// older pin or an oversized withdrawal must resolve the logical keys.
+    fn row_predicate(&self) -> Result<String> {
+        let mut predicate = self.grant_predicate()?;
+        if !self.policy.hidden_documents.is_empty()
+            && self.policy.hidden_at(self.manifest.lance_version).is_none()
+        {
+            let hidden = hidden_predicate(&self.policy);
+            predicate = format!("({predicate}) AND NOT ({hidden})");
+        }
+        Ok(predicate)
+    }
+
+    pub(crate) fn admission_predicate(&self) -> Result<String> {
+        let predicate = self.row_predicate()?;
         if self.policy.retired_sources.is_empty() {
             return Ok(predicate);
         }
