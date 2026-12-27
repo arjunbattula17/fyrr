@@ -903,7 +903,9 @@ def team(monkeypatch):
         quota=None,
         quota_limit=2,
         refused=None,
+        oversized=None,
         tail={},
+        message_pages=iter(()),
         directory=iter(()),
         damaged=False,
         copies=1,
@@ -959,7 +961,8 @@ def team(monkeypatch):
             if "pageToken" not in query:
                 return 200, {"messages": [{"id": ids[0]}], "nextPageToken": TOKEN}, {}
             assert query["pageToken"] == [TOKEN]
-            return 200, {"messages": [{"id": i} for i in ids[1:]]}, {}
+            page = next(state.message_pages, ids[1:])
+            return 200, {"messages": [{"id": i} for i in page]}, {}
         identity = path.split("/")[1]
         if account == state.quota:
             reads = sum(u == account and "/messages/" in p for u, p in state.calls)
@@ -968,6 +971,8 @@ def team(monkeypatch):
                 return 403, _quota("userRateLimitExceeded"), {}
         if account == "b@example.com" and identity == state.refused:
             return 404, {}, {}
+        if account == "b@example.com" and identity == state.oversized:
+            return 200, b"x" * ((16 << 20) + 1), {}
         text = "Přehled 東京" if identity == "shared" else account
         if identity in state.plain:
             return 200, MESSAGE | {"id": identity, "payload": _part("text/plain", text)}, {}
@@ -1009,6 +1014,10 @@ def team(monkeypatch):
             cursor = batch.cursor
             assert len(cursor.encode()) <= 16_384
             for row in batch.changes.to_pylist():
+                if row["sections"][0]["text"] == "\0":
+                    # Quarantine leaves the previously published revision in place.
+                    assert row["root_id"] == f"gmail:b:{state.oversized}"
+                    continue
                 attached = (
                     scope["include_attachments"]
                     and row["root_id"].split(":")[-1] not in state.plain
@@ -1113,6 +1122,55 @@ def test_team_malformed_message(team):
     assert len(rows) == 6 and rows[1]["root_id"] == "gmail:a:private"
 
 
+@pytest.mark.parametrize("failure", [404, "response_limit"])
+@pytest.mark.parametrize(("full", "omit_once"), [(False, False), (True, False), (True, True)])
+def test_team_message_failure(team, monkeypatch, failure, full, omit_once):
+    team.members[:] = team.members[1:2]
+    team.messages["b@example.com"] = ["first", "lost", "last"]
+    team.plain.add("first")
+    team.scope["include_attachments"] = True
+    with monkeypatch.context() as patch:
+        if full:
+            # Publish body-only copies while the encoded attachments exceed the limit.
+            patch.setattr(_http, "MAX_RESPONSE", 4096)
+            team.copies = 250
+        [initial] = team.source().content(None)
+    team.known.update((r["root_id"], r["source_revision"]) for r in initial.changes.to_pylist())
+    # A full refresh can now add the files. A normal sync drops them instead.
+    team.scope["include_attachments"] = full
+    team.messages["b@example.com"].append("new")
+    if failure == 404:
+        team.refused = "lost"
+    else:
+        team.oversized = "lost"
+    [batch] = team.source(full=full).content(initial.cursor)
+    rows = {r["root_id"]: r for r in batch.changes.to_pylist()}
+    assert {"gmail:b:last", "gmail:b:new"} <= rows.keys()
+    assert len(rows["gmail:b:last"]["sections"]) == 1 + full
+    if failure == 404:
+        assert "gmail:b:lost" not in rows
+    else:
+        assert rows["gmail:b:lost"]["sections"][0]["text"] == "\0"
+    # Quarantine leaves the previously published revision in place.
+    for root in ("gmail:b:last", "gmail:b:new"):
+        team.known[root] = rows[root]["source_revision"]
+    assert {root for root, readers in team.grants().items() if not readers} == {"gmail:b:lost"}
+    cursor = batch.cursor
+    if omit_once:
+        # Only the first walk misses lost. The second still lists it for retry.
+        team.message_pages = iter([["last", "new"]])
+        cursor = team.sync(cursor)
+    team.refused = team.oversized = None
+    cursor = team.sync(cursor)
+    if full:
+        assert team.known["gmail:b:lost"].startswith("files:")
+    reads = [p.split("/messages/")[1] for _, p in team.calls if "/messages/" in p]
+    assert reads == (["lost", "lost/attachments/file", "lost"] if full else ["lost"])
+    assert all(team.grants().values())
+    team.sync(cursor)
+    assert not any("/messages/" in p for _, p in team.calls)
+
+
 @pytest.mark.parametrize("failure", [403, 404, "refresh", "full"])
 def test_team_attachments(team, monkeypatch, failure):
     if failure == "full":
@@ -1193,7 +1251,10 @@ def test_team_refresh_retry(team, monkeypatch, failure):
         for user, path in team.calls
         if user == "b@example.com" and "/messages/" in path
     ]
-    assert reads == (["third", "fourth", "fifth"] if quota else ["shared", "private"])
+    if quota:
+        assert reads == ["third", "fourth", "fifth"]
+    else:
+        assert reads == (["shared"] if failure == 404 else ["shared", "private"])
     assert all(team.grants().values())
 
 
@@ -1275,6 +1336,36 @@ def test_team_attachment_retry(team, monkeypatch, failure):
         assert all(team.grants().values())
     team.sync(cursor)
     assert not any("/messages/" in path for _, path in team.calls)
+
+
+@pytest.mark.parametrize("failure", [404, "response_limit"])
+def test_team_full_message_retry(team, monkeypatch, failure):
+    team.members.pop(0)
+    team.scope["include_attachments"] = False
+    team.messages["b@example.com"] = ["first", "lost"]
+    initial = cursor = team.sync(None)
+    if failure == 404:
+        team.refused = "lost"
+    else:
+        team.oversized = "lost"
+    tail = [f"m{i}" for i in range(10)]
+    team.messages["b@example.com"].extend(tail)
+    team.messages["c@example.com"] = ["shared", "private", "other"]
+    reads = []
+    with monkeypatch.context() as patch:
+        # Directory and mailbox lists leave room for only part of the tail.
+        patch.setattr(_http, "MAX_PAGES", 16)
+        for i in range(3):
+            cursor = team.sync(cursor, full=i == 0)
+            reads.extend(p.split("/")[-1] for _, p in team.calls if "/messages/m" in p)
+    assert reads == tail
+    assert team.grants()["gmail:c:other"]
+    cursor = team.sync(cursor)
+    assert [p.split("/")[-1] for _, p in team.calls if "/messages/" in p] == ["lost"]
+    team.messages["b@example.com"].remove("lost")
+    [batch] = team.source().content(cursor)
+    assert [r["root_id"] for r in batch.changes.to_pylist()] == ["gmail:b:lost"]
+    assert batch.cursor == initial
 
 
 @pytest.mark.parametrize("cut", ["denied", "quota", "budget"])
