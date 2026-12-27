@@ -62,6 +62,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.
 - [Mattermost](docs/connectors/mattermost.md) indexes threads and conversations in selected public channels with fixed readers (needs v0.3.0).
 - [Paperless-ngx](docs/connectors/paperless-ngx.md) makes scanned documents searchable by their latest OCR text, correspondent, type, tags and date with fixed readers (needs v0.3.0).
+- [Shortcut](docs/connectors/shortcut.md) makes the stories and epics of a workspace searchable with their comments through the beta of REST API v4, for fixed readers and with a read-only token (needs v0.3.0).
 - Search [your own documents and assignments](docs/mcp-tools.md#find-your-own-documents-needs-v030) with `me` using linked accounts (needs v0.3.0).
 - [Filter issues](docs/mcp-tools.md#shared-connector-attributes-needs-v030) by assignee, priority or type and discover the values you can read with `list_filters` (needs v0.3.0).
 - Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).

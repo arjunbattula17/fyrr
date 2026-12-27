@@ -44,7 +44,7 @@ Only allow the hosts of the sources you configure.
 | --- | --- | --- | --- |
 | GitHub, GitLab, Bitbucket, Azure DevOps | `api.github.com`, `gitlab.com`, `api.bitbucket.org`, `dev.azure.com` | Installation token exchange for GitHub, repositories, projects, refs, paths, issue and review IDs | `api_endpoint` |
 | Jira Cloud, Confluence Cloud | `api.atlassian.com`, also the Jira site for site requests | Cloud, project, issue, space, page and user IDs | `api_endpoint`, `cloud_id`, `site_url` |
-| Asana, ClickUp, Linear, monday.com, Trello | `app.asana.com`, `api.clickup.com`, `api.linear.app`, `api.monday.com`, `api.trello.com` | Project, list, team and board queries | `api_endpoint` |
+| Asana, ClickUp, Linear, monday.com, Shortcut, Trello | `app.asana.com`, `api.clickup.com`, `api.linear.app`, `api.monday.com`, `api.app.shortcut.com`, `api.trello.com` | Project, list, team, workspace and board queries | `api_endpoint` |
 | Airtable, Coda, GitBook, Guru, Miro, Notion | `api.airtable.com`, `coda.io`, `api.gitbook.com`, `api.getguru.com`, `api.miro.com`, `api.notion.com` | Table, document, space, collection, board and page IDs | `api_endpoint` |
 | Discord, Slack, HubSpot, Intercom | `discord.com`, `slack.com`, `api.hubapi.com`, `api.intercom.io` | Channels, message ranges, account, CRM property and collection queries | `api_endpoint` |
 | Google Drive and Directory | `www.googleapis.com` and the service account's `token_uri` (normally `oauth2.googleapis.com`) | Signed delegation assertion, scopes, subject, file and directory queries | `api_endpoint` and `service_account` |
