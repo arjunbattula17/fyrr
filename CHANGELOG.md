@@ -22,6 +22,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
+- [MCP `list_filters`](docs/mcp-tools.md#source-freshness-needs-v030) with `include_sources` shows when fyrr last read each source you can search and when it published the index (needs v0.3.0).
 - The reader accepts [MCP `2026-07-28`](docs/mcp-tools.md#transport) over HTTP and stdio without a handshake (needs v0.3.0).
 - [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
@@ -43,6 +44,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
 - [Google Drive](docs/connectors/google-drive.md) sources with fixed readers can index files and folders shared with a service account without domain-wide delegation (needs v0.3.0).
 - [Google Drive](docs/connectors/google-drive.md#csv-and-plain-text-needs-v030) can index UTF-8 CSV and plain text uploads. Add `csv` and `txt` to `extensions` and run a full sync once to include existing files (needs v0.3.0).
+- [Gmail](docs/connectors/gmail.md), [Google Calendar](docs/connectors/google-calendar.md), [Google Chat](docs/connectors/google-chat.md) and [GCS](docs/connectors/gcs.md) can renew content access tokens during a scan with a service account (needs v0.3.0).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - [Outlook](docs/connectors/outlook.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - [Gmail](docs/connectors/gmail.md#search-attachments-needs-v030) can search attachment text with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
@@ -99,6 +101,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - HTTP readers now allow 120 requests per minute per user or key and 1,200 per reader by default. [Group limits](docs/reader-writer.md#request-limits) apply only when configured. The log names the limit behind a `429`.
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - The examples, Helm chart and `fyrr mcp FOLDER` enable [search without accents](docs/tuning.md#the-analyzer-of-the-text) for new namespaces. Existing namespaces keep their setting. If you copy a new example over an old configuration, `writer status` warns when `namespace.analyzer.ascii_folding` differs.
+- The examples, Helm chart and `fyrr mcp FOLDER` set `max_token_length = 128` so new indexes can find full commit hashes and other long identifiers. Existing namespaces and folder indexes keep their original limit. The default stays at 40 bytes.
 - [Jira](docs/connectors/jira.md#permissions) with `permissions = "sync"` skips team-managed, service and publicly browsable projects. Each run and `writer status` show counts by reason (needs v0.3.0).
 - [`writer status --sources`](docs/cli.md#status) shows when each source failed, why and when the writer will retry it (needs v0.3.0).
 - `writer status` shows a table on terminals and keeps JSON for pipes and `--json`. Use `--sources` for content read times, published document counts, skipped entries and unlinked account counts.
@@ -129,6 +132,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [OneNote](docs/connectors/onenote.md#limits) indexes pages without a title or modification time and quarantines pages without a section instead of stopping the scan (needs v0.3.0).
 - SharePoint indexes published pages without a title or modification time and quarantines pages with missing site or publication data, links or incomplete text web parts (needs v0.3.0).
 - [Teams](docs/connectors/teams.md#incomplete-messages-needs-v030) indexes messages without a subject, text or author, quarantines threads without a link or with a message that may be deleted or blocked by a policy, and leaves out channels of an unknown type instead of stopping the scan (needs v0.3.0).
+- [Outlook Calendar](docs/connectors/outlook-calendar.md#incomplete-events-needs-v030) indexes events without a subject, body or location, quarantines events without a link, version or times and leaves out events that may be private, cancelled or drafts (needs v0.3.0).
 - Permissions and members syncs recheck files awaiting a download retry after a full content sync, even when the listed version is unchanged (needs v0.3.0).
 - OneDrive and SharePoint quarantine unreadable files, sync the rest and retry failed downloads on the next content sync (needs v0.3.0).
 - [Intercom](docs/connectors/intercom.md#documents) keeps scanning when a title, timestamp or pagination link is missing and quarantines articles without a URL. It skips translated articles and removes indexed copies if the default language does not confirm publication and an empty audience list.
