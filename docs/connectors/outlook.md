@@ -96,6 +96,21 @@ hidden folder gives no messages.
 Sensitivity labels of Microsoft Purview are **not** checked, only Outlook's own
 sensitivity setting.
 
+### Incomplete messages (needs v0.3.0)
+
+Microsoft Graph may leave out details of a message. The other messages keep syncing:
+
+| Missing | Result |
+| --- | --- |
+| Subject, sender, recipient or sent date | The message is indexed without it. |
+| Text | The message is indexed with its subject, sender, recipients and sent date. |
+| Link, version, received date or text format | The message goes into [quarantine](../architecture.md#terms). |
+| Folder, whether it is a draft, or the properties that mark it as private or hidden | Nobody finds the message, and its indexed copy is removed. |
+
+The sync fails if a message has no ID, or if the folder lacks its ID or may be hidden.
+It also fails if no message shows its text, or none shows whether it is private. Then the
+token may have only `Mail.ReadBasic`. A failed sync keeps what is already indexed.
+
 ## Search attachments (needs v0.3.0)
 
 To find a message by words in its attachments, install the `documents` extra
@@ -110,7 +125,7 @@ with the Graph attachment ID and filename, for example
 `Attachment AAMkAA== · report.docx`. Two files with the same name have
 different IDs.
 
-- Only visible messages with `hasAttachments = true` get extra Graph reads.
+- Only visible messages get extra Graph reads, unless `hasAttachments` is `false`.
   Per message and account on each pass, fyrr reads up to eight pages of
   metadata, considers the first eight entries (including inline images),
   downloads up to eight files in ID order and checks the message version
@@ -128,8 +143,9 @@ different IDs.
   exceeds the commit budget, fyrr keeps just the original message.
 - Unsupported, encrypted, empty, damaged or timed-out files add no text.
   If the parser cannot start, check the `documents` extra.
-- If the message changes during the read or Graph denies access to a file
-  or reports it missing, the scan continues with the other messages.
+- If the message changes during the read, its file list is incomplete, or Graph
+  denies access to a file or reports it missing, the scan continues with the
+  other messages.
   A content sync keeps the last published version and tries again on the
   next run. A permissions sync withholds access until the reader can prove
   the indexed version again. A failed folder listing still stops the scan.

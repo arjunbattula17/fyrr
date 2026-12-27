@@ -181,11 +181,7 @@ def mailbox(raw: str, display: str | None = None) -> Address | None:
         return None
 
 
-def render(body: str, read: Callable[[str], Header]) -> str:
-    if not _visible(body):
-        return ""
-    if body == "\0":
-        return body
+def headers(read: Callable[[str], Header]) -> list[str]:
     lines = []
     for name in ("From", "To", "Cc", "Date"):
         try:
@@ -207,6 +203,15 @@ def render(body: str, read: Callable[[str], Header]) -> str:
         except Exception:
             # A damaged address, encoded word or date affects only this line.
             continue
+    return lines
+
+
+def render(body: str, read: Callable[[str], Header]) -> str:
+    if not _visible(body):
+        return ""
+    if body == "\0":
+        return body
+    lines = headers(read)
     return "\n".join([*lines, "", body]) if lines else body
 
 
