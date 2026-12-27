@@ -126,6 +126,7 @@ impl PreparedReader {
     pub(super) fn required_mask(&self) -> Option<&RowAddrMask> {
         match &self.current.filter {
             Some(FilterSelection::Masked { eligible, .. }) => Some(eligible),
+            _ if !self.hidden_rows().is_empty() => Some(self.selected_rows()),
             _ => None,
         }
     }

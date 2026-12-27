@@ -8,7 +8,8 @@
 >   each one, and only a release `0.x.0` can bring one.
 > - fyrr promises [compatibility](#compatibility) from v0.2.0 on. It does not read data of
 >   v0.1.x: recreate it.
-> - Once a newer writer has written, an older writer can be refused. Readers go on serving.
+> - Once a newer writer has written, an older writer can be refused. Readers keep
+>   serving the [namespace formats](#namespace-formats) they support.
 
 ## Find what you need
 
@@ -73,6 +74,7 @@ These changes also affect older writers. Upgrade all readers and then all writer
 
 | Feature | What it writes | An older writer then |
 | --- | --- | --- |
+| [Hidden documents](cli.md#hide-one-document) | Policy 7.0 while any document is hidden. | A 0.2.1 writer refuses to sync, commit or maintain that namespace. |
 | [Retryable writes](http-write.md#retrying-a-write) | An idempotency key needs a [serving head](#what-is-promised) of at least 4.3. A write that skips every row counts too. | Refuses every write to that namespace, ordinary ones included, if it supports heads only up to 4.2. |
 | New write API namespaces [without some indexes](#indexes-that-a-namespace-can-leave-out) | A [content manifest](#what-is-promised) of version 6.1. | Refuses to publish to that namespace, if it supports only 6.0. |
 
@@ -284,6 +286,15 @@ need no migration.
 | --- | --- | --- | --- |
 | With vectors, including vectors supplied by clients | 6.0 or 6.1 | 5.0 | Embedding profile |
 | Keyword search only (needs v0.3.0) | [7.0](../schemas/content-manifest-vectorless.schema.json) | [6.0](../schemas/policy-artifact-vectorless.schema.json) | Explicit `null` |
+
+**Before [hiding a document](cli.md#hide-one-document) (needs v0.3.0), upgrade
+all readers and then all writers.** Both formats use [policy 7.0](../schemas/policy-artifact-hidden.schema.json)
+while any document is hidden. At their next version check, within 60 seconds,
+readers of 0.2.1 refuse policy 7.0 with `authorization_unavailable`. They already
+refuse keyword-only manifests.
+New readers accept all three policies. Showing the last hidden document restores
+the policy version in the table. The content manifest and embedding settings
+stay unchanged. There is no need to reindex.
 
 **If you supply vectors (needs v0.3.0).** In 0.2 you could omit `[embedding]` and
 still create a vector namespace. The new default is keyword search only. Before
