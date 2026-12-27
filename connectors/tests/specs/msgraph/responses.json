@@ -20,7 +20,8 @@
     "/sites/{site-id}": "site",
     "/sites/{site-id}/drives": "driveCollectionResponse",
     "/sites/{site-id}/pages/graph.sitePage": "sitePageCollectionResponse",
-    "/sites/{site-id}/pages/{baseSitePage-id}/graph.sitePage": "sitePage"
+    "/sites/{site-id}/pages/{baseSitePage-id}/graph.sitePage": "sitePage",
+    "/users/{user-id}/calendars/{calendar-id}/calendarView": "eventCollectionResponse"
   },
   "components": {
     "schemas": {
@@ -122,15 +123,6 @@
           "receivedDateTime": {"pattern": "^[0-9]{4,}-(0[1-9]|1[012])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,12})?(Z|[+-][0-9][0-9]:[0-9][0-9])$", "type": "string", "format": "date-time", "nullable": true},
           "lastModifiedDateTime": {"pattern": "^[0-9]{4,}-(0[1-9]|1[012])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,12})?(Z|[+-][0-9][0-9]:[0-9][0-9])$", "type": "string", "format": "date-time", "nullable": true},
           "singleValueExtendedProperties": {"type": "array", "items": {"$ref": "#/components/schemas/singleValueLegacyExtendedProperty"}}
-        }
-      },
-      "itemBody": {
-        "type": "object",
-        "required": ["@odata.type"],
-        "properties": {
-          "@odata.type": {"type": "string"},
-          "content": {"type": "string", "nullable": true},
-          "contentType": {"type": "string", "enum": ["text", "html"], "nullable": true}
         }
       },
       "recipient": {
@@ -335,6 +327,59 @@
         "properties": {
           "@odata.type": {"type": "string"},
           "innerHtml": {"type": "string", "nullable": true}
+        }
+      },
+      "eventCollectionResponse": {
+        "type": "object",
+        "properties": {
+          "value": {"type": "array", "items": {"$ref": "#/components/schemas/event"}},
+          "@odata.nextLink": {"type": "string", "nullable": true}
+        }
+      },
+      "event": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string"},
+          "changeKey": {"type": "string", "nullable": true},
+          "type": {"type": "string", "enum": ["singleInstance", "occurrence", "exception", "seriesMaster"], "nullable": true},
+          "isCancelled": {"type": "boolean", "nullable": true},
+          "isDraft": {"type": "boolean", "nullable": true},
+          "sensitivity": {"type": "string", "enum": ["normal", "personal", "private", "confidential"], "nullable": true},
+          "subject": {"type": "string", "nullable": true},
+          "isAllDay": {"type": "boolean", "nullable": true},
+          "start": {"$ref": "#/components/schemas/dateTimeTimeZone", "nullable": true},
+          "end": {"$ref": "#/components/schemas/dateTimeTimeZone", "nullable": true},
+          "body": {"$ref": "#/components/schemas/itemBody", "nullable": true},
+          "location": {"$ref": "#/components/schemas/location", "nullable": true},
+          "webLink": {"type": "string", "nullable": true}
+        }
+      },
+      "dateTimeTimeZone": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "dateTime": {"type": "string"},
+          "timeZone": {"type": "string", "nullable": true}
+        }
+      },
+      "itemBody": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "contentType": {"type": "string", "enum": ["text", "html"], "nullable": true},
+          "content": {"type": "string", "nullable": true}
+        }
+      },
+      "location": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "displayName": {"type": "string", "nullable": true}
         }
       },
       "ODataErrors.ODataError": {
