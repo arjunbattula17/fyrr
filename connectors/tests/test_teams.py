@@ -39,6 +39,10 @@ def message(identity, parent=None, channel=CHANNEL):
     }
 
 
+def listed_channel(identity, kind):
+    return graph_object("channel", id=identity, membershipType=kind)
+
+
 @pytest.fixture
 def teams(monkeypatch):
     for token in ("primary", "alice", "bob"):
@@ -46,8 +50,11 @@ def teams(monkeypatch):
     view = {}
     reply = {
         **message("81", "7"),
-        "body": {"contentType": "text", "content": "<OK>"},
-        "from": {"application": {"displayName": "Liška 🦊"}},
+        "body": graph_object("itemBody", contentType="text", content="<OK>"),
+        "from": graph_object(
+            "chatMessageFromIdentitySet",
+            application=graph_object("identity", displayName="Liška 🦊"),
+        ),
         "lastModifiedDateTime": "2026-04-01T10:00:00Z",
     }
 
@@ -68,6 +75,7 @@ def teams(monkeypatch):
                 return self.send_json(
                     200,
                     {
+                        "@odata.type": "#microsoft.graph.user",
                         "id": ALICE if alice else BOB,
                         "accountEnabled": True,
                         "userType": "Member",
@@ -78,6 +86,7 @@ def teams(monkeypatch):
                 return self.send_json(
                     200,
                     {
+                        "@odata.type": "#microsoft.graph.channel",
                         "id": CHANNEL,
                         "membershipType": state.get("channel", "standard"),
                         "tenantId": TENANT,
@@ -99,14 +108,19 @@ def teams(monkeypatch):
             match url.path.removeprefix(PATH), parse_qs(url.query):
                 case "", {"$top": ["50"], "$expand": ["replies"]}:
                     post = dict(message("7"), **view["post"])
-                    post["from"] = {"user": {"displayName": "Jiří"}}
+                    post["from"] = graph_object(
+                        "chatMessageFromIdentitySet",
+                        user=graph_object("teamworkUserIdentity", displayName="Jiří"),
+                    )
                     post["replies@odata.nextLink"] = link.replace("?", "/7/replies?")
                     post["replies"] = [
                         {**message("78", "7"), "messageType": "systemEventMessage"},
                         {**message("79", "7"), "deletedDateTime": STAMP},
-                        {**message("80", "7"), "recipient": {}},
                         {**message("82", "7"), "policyViolation": {}},
-                        {**message("83", "7"), "from": {"user": None}},
+                        {
+                            **message("83", "7"),
+                            "from": graph_object("chatMessageFromIdentitySet", user=None),
+                        },
                     ]
                     items = [
                         *([] if bob else [post]),
@@ -200,13 +214,17 @@ def test_channel_posts_and_replies(teams):
     ("changes", "error"),
     [
         (
-            {"channelIdentity": {"teamId": TEAM, "channelId": "19:other@thread.tacv2"}},
+            {
+                "channelIdentity": graph_object(
+                    "channelIdentity", teamId=TEAM, channelId="19:other@thread.tacv2"
+                )
+            },
             "scope_mismatch",
         ),
         ({"webUrl": message("82")["webUrl"]}, "scope_mismatch"),
         ({"replyToId": "8"}, "scope_mismatch"),
         ({"id": "../9"}, "message_invalid"),
-        ({"body": {"contentType": "text", "content": 1}}, "message_invalid"),
+        ({"body": graph_object("itemBody", contentType="text", content=1)}, "message_invalid"),
         ({"deletedDateTime": "invalid"}, "timestamp_invalid"),
     ],
 )
@@ -279,11 +297,11 @@ def test_whole_team(monkeypatch):
                     200,
                     {
                         "value": [
-                            *[dict(id=c, membershipType="standard") for c in channels],
-                            dict(id="19:p@thread.tacv2", membershipType="private"),
-                            dict(id="19:s@thread.tacv2", membershipType="shared"),
-                            dict(id="19:u@thread.tacv2", membershipType="unknownFutureValue"),
-                            dict(id="19:t@thread.tacv2", membershipType="unTyped"),
+                            *[listed_channel(c, "standard") for c in channels],
+                            listed_channel("19:p@thread.tacv2", "private"),
+                            listed_channel("19:s@thread.tacv2", "shared"),
+                            listed_channel("19:u@thread.tacv2", "unknownFutureValue"),
+                            listed_channel("19:t@thread.tacv2", "unTyped"),
                         ]
                     },
                 )
@@ -294,6 +312,8 @@ def test_whole_team(monkeypatch):
             }:
                 return self.send_json(400, {})
             posts = [dict(message(str(i), channel=channel), replies=[]) for i in range(50)]
+            if broken == "replies":
+                posts[0]["replies"] = None
             if broken == "short":
                 posts[0]["replies@odata.count"] = 1
             if broken == "link":
@@ -334,7 +354,7 @@ def test_whole_team(monkeypatch):
         calls.clear()
         assert not list(scan()) and len(calls) == 3
         channels[0] = "19:new@thread.tacv2"
-        for broken in ("channels", "messages", "short", "link"):
+        for broken in ("channels", "messages", "replies", "short", "link"):
             with pytest.raises(ValueError, match=r"graph_(response|next_link)_invalid"):
                 for row in scan():
                     assert row["op"] != "delete", broken
@@ -354,12 +374,15 @@ def test_thread_quarantine_and_deletion(teams):
     limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=72 + bylines)
     for size, quarantined in [(9, False), (10, True)]:
         first, other = sync(
-            "content", limits=limits, body={"contentType": "text", "content": "🦊" * size}
+            "content",
+            limits=limits,
+            body=graph_object("itemBody", contentType="text", content="🦊" * size),
         ).documents[0]["body"]["changes"]
         assert (first["sections"][0]["text"] == "\0") == quarantined
         assert other["sections"][0]["text"] != "\0"
-    change = sync("content", deletedDateTime=STAMP).documents[0]["body"]["changes"][0]
-    assert len(change["sections"]) == 2 and change["metadata"]["updated_at"] == STAMP
+    for hidden in ({"recipient": {}}, {"deletedDateTime": STAMP}):
+        change = sync("content", **hidden).documents[0]["body"]["changes"][0]
+        assert len(change["sections"]) == 2 and change["metadata"]["updated_at"] == STAMP
 
 
 @pytest.mark.parametrize(
@@ -418,8 +441,14 @@ def test_card_post(teams, kind):
             card = {"actions": [{"type": "Action.ShowCard", "card": card}]}
     post = dict(
         subject=None,
-        body={"contentType": "html", "content": '<attachment id="1"></attachment>'},
-        attachments=[{"contentType": content_type, "content": json.dumps(card)}],
+        body=graph_object(
+            "itemBody", contentType="html", content='<attachment id="1"></attachment>'
+        ),
+        attachments=[
+            graph_object(
+                "chatMessageAttachment", contentType=content_type, content=json.dumps(card)
+            )
+        ],
     )
     row = teams[0]("content", post=post).documents[0]["body"]["changes"][0]
     assert row["metadata"]["title"] == "Rozvrh 🦊"
@@ -427,7 +456,8 @@ def test_card_post(teams, kind):
 
 
 def test_image_post_title(teams):
-    post = dict(subject=None, body={"contentType": "html", "content": "<img>"})
+    body = graph_object("itemBody", contentType="html", content="<img>")
+    post = dict(subject=None, body=body)
     row = teams[0]("content", post=post).documents[0]["body"]["changes"][0]
     assert row["metadata"]["title"] == "Teams message 7"
 
@@ -443,10 +473,10 @@ def test_incomplete_team_cannot_reconcile(monkeypatch, broken):
             url = urlsplit(self.path)
             link = server.endpoint + url.path + "?$skiptoken=next"
             if url.path == BASE.rsplit("/", 1)[0]:
-                private = dict(id="19:p@thread.tacv2", membershipType="private")
+                private = listed_channel("19:p@thread.tacv2", "private")
                 if broken in ("empty", "no-standard"):
                     return self.send_json(200, {"value": [] if broken == "empty" else [private]})
-                standard = dict(id=CHANNEL, membershipType="standard")
+                standard = listed_channel(CHANNEL, "standard")
                 if broken == "channels":
                     if url.query == "$skiptoken=next":
                         return self.send_json(200, {"value": [private]})

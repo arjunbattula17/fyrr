@@ -100,6 +100,8 @@ class _Message:
     label: str
     title: str
     body: str
+    shown: set[str]
+    lacking: set[str]
 
 
 def _optional(value, kind):
@@ -156,18 +158,19 @@ def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | 
         or "\\" in url
     ):
         raise ValueError("teams_scope_mismatch")
-    if (
-        url is None
-        or kind is None
-        or not item.keys() >= {"deletedDateTime", "policyViolation"}
-        or modified is None
-        or team is None
-        or channel is None
-        or (parent is not None and reply_to is None)
-    ):
+    checks = {
+        "fields": None not in (url, kind, modified, team, channel)
+        and item.keys() >= {"deletedDateTime", "policyViolation"},
+        "text": None not in (body.get("content"), body.get("contentType")),
+    }
+    if parent is not None:
+        checks["parent"] = reply_to is not None
+    shown = {name for name, passed in checks.items() if passed}
+    lacking = checks.keys() - shown
+    if lacking - {"text"}:
         stamp = _timestamp(modified) if modified else None
         first = stamp or datetime.fromtimestamp(0, UTC)
-        return _Message(first, stamp, "", f"Teams message {identity}", "\0")
+        return _Message(first, stamp, "", f"Teams message {identity}", "\0", shown, lacking)
     match item.get("from"):
         case {"user": {"displayName": str(name)}} | {"application": {"displayName": str(name)}}:
             author = _fit(name, 256)
@@ -187,12 +190,16 @@ def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | 
         f"{url} · {byline}",
         title,
         f"{byline}\n{content}" if content.strip() else byline,
+        shown,
+        lacking,
     )
 
 
 @dataclass(frozen=True)
 class _Thread(Document):
     sections: list[Section]
+    shown: set[str]
+    lacking: set[str]
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         change = super().upsert(readers, limit)
@@ -262,6 +269,7 @@ def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> 
             if "replies" + key in post:
                 page[key] = post["replies" + key]
     messages = [first]
+    shown, lacking = first.shown, first.lacking
     modified = first.modified
     size = len(first.body.encode())
     seen = set()
@@ -271,6 +279,8 @@ def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> 
             raise ValueError("teams_message_invalid")
         seen.add(reply["id"])
         if message:
+            shown = shown | message.shown
+            lacking = lacking | message.lacking
             modified = max(filter(None, (modified, message.modified)), default=None)
             size += len(message.body.encode())
             if size <= limit:
@@ -300,6 +310,8 @@ def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> 
         title=first.title,
         text="",
         sections=sections,
+        shown=shown,
+        lacking=lacking,
         project=channel,
         updated_at=modified,
     )
@@ -351,17 +363,32 @@ class Teams(GraphSnapshot[Scope]):
 
     def documents(self) -> Iterator[Document]:
         base = f"/v1.0/teams/{self.context.scope.team_id.lower()}/channels"
+        waiting: list[_Thread] = []
+        shown: set[str] = set()
         with self._client() as api:
             for scope in self._channels(api, base):
                 path = f"{base}/{scope.channel_id}/messages"
                 for post, expanded in _posts(api, path):
-                    if thread := _thread(
+                    thread = _thread(
                         api, path, scope, post, expanded, self.context.limits.document_max_bytes
-                    ):
+                    )
+                    if thread is None:
+                        continue
+                    if thread.shown - shown:
+                        shown |= thread.shown
+                        yield from [t for t in waiting if t.lacking <= shown]
+                        waiting = [t for t in waiting if not t.lacking <= shown]
+                    if thread.lacking <= shown:
                         yield thread
+                    else:
+                        waiting.append(thread)
+        if waiting and not hasattr(self, "_known"):
+            raise ValueError("teams_message_invalid")
+        yield from waiting
 
     def _delegate(self, profile: Principal) -> Self:
         delegate = super()._delegate(profile)
+        delegate._known = self._known
         scope = self.context.scope
         path = f"/v1.0/teams/{scope.team_id.lower()}/channels/{scope.channel_id}"
         with delegate._client() as api:

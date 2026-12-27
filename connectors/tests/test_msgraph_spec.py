@@ -271,11 +271,15 @@ def teams_page():
         "attachments": [card],
         "replies": [reply],
     }
-    return {"value": [post, {**chat.message("8"), "replies": []}]}
+    other = {**chat.message("8"), "replies": [chat.message("82", "8")]}
+    return {"value": [post, other], "@odata.count": 2}
 
 
 def test_teams_optional_fields(teams_graph, subtests, answers):
     sync, prefix = teams_graph
+    # The usual answers of the other tests match the description too.
+    sync("content")
+    sync("permissions", "sync")
     page = teams_page()
     member = od.graph_object(
         "aadUserConversationMember",
@@ -289,9 +293,15 @@ def test_teams_optional_fields(teams_graph, subtests, answers):
         chat.BASE: od.graph_object(
             "channel", id=chat.CHANNEL, tenantId=chat.TENANT, membershipType="standard"
         ),
-        chat.BASE + "/allMembers": {"value": [member, {**member, "userId": chat.BOB}]},
+        chat.BASE + "/allMembers": {
+            "value": [member, {**member, "userId": chat.BOB}],
+            "@odata.count": 2,
+        },
     }
-    replies = {chat.PATH + "/7/replies": {"value": page["value"][0]["replies"]}}
+    replies = {
+        f"{chat.PATH}/{post['id']}/replies": {"value": post["replies"], "@odata.count": 1}
+        for post in page["value"]
+    }
     full = {chat.PATH: page, **replies}
     bob = {**own, "/v1.0/me": {**own["/v1.0/me"], "id": chat.BOB}, **full}
 
@@ -363,11 +373,94 @@ def test_teams_optional_fields(teams_graph, subtests, answers):
         row = content(answer)["7"]
         assert row["sections"][0]["text"] == "\0"
         assert bool(row["metadata"].get("updated_at")) == (len(old) == 1)
+    settings = {
+        "api_endpoint": "http://" + prefix.removeprefix("graph:").rstrip(":"),
+        "access_token": {"env": "FYRR_TEAMS_PRIMARY"},
+    }
+    scope = {"team_id": chat.TEAM, "channel_id": chat.CHANNEL}
+    known = {row["root_id"]: "old" for row in complete.values()}
+
+    def grants(answer):
+        views = {"primary": {**full, chat.PATH: answer}, "bob": bob}
+        sync("permissions", "sync", answers=views)
+        profiles = [{"user_id": chat.BOB, "access_token": {"env": "FYRR_TEAMS_BOB"}}]
+        source = scan("teams", {**settings, "profiles": profiles}, scope, proven, readers=())
+        return next(source.permissions(None)).documents
+
+    proven = {}
+    sync("permissions", "sync", answers={"primary": full, "bob": bob})
+    rows = next(scan("teams", settings, scope, {}, readers=()).content(None)).changes.to_pylist()
+    proven.update({row["root_id"]: row["source_revision"] for row in rows})
+    assert all(doc.readers for doc in grants(page))
+    for key in (
+        "body",
+        "channelIdentity",
+        "deletedDateTime",
+        "messageType",
+        "policyViolation",
+        "replyToId",
+        "webUrl",
+    ):
+        with subtests.test(missing_everywhere=key):
+            answer = deepcopy(page)
+            # Only a reply needs replyToId, so a post without replies does not prove it.
+            answer["value"].append({**chat.message("9"), "replies": []})
+            answer["@odata.count"] = 3
+            for item in answer["value"]:
+                for message in (item, *item["replies"]):
+                    del message[key]
+            revoked = grants(answer)
+            assert len(revoked) == 2 and not any(doc.readers for doc in revoked)
+            source = scan("teams", settings, scope, known)
+            changes = []
+            # A quarantined thread leaves search, so none may be handed over.
+            with pytest.raises(ValueError, match="teams_message_invalid"):
+                for batch in source.content(None):
+                    changes += batch.changes.to_pylist()
+            assert key == "replyToId" or not changes
+            assert all(not row["root_id"].endswith((":7", ":8")) for row in changes)
+    # One bad reply among good messages of the same thread takes only this thread along.
+    first, second = deepcopy(page["value"])
+    second["replies"] = []
+    bad = {**chat.message("84", "7"), "policyViolation": None}
+    for key in ("body", "policyViolation", "replyToId", "webUrl"):
+        with subtests.test(bad_reply=key):
+            first["replies"] = [reply for reply in first["replies"] if reply["id"] != "84"]
+            first["replies"].append({name: value for name, value in bad.items() if name != key})
+            answer = {"value": [first, second]}
+            rows = content(answer)
+            assert (rows["7"]["sections"][0]["text"] == "\0") == (key != "body")
+            assert rows["8"]["sections"][0]["text"] != "\0"
+            view = {chat.PATH: {"value": [page["value"][0], second]}}
+            views = {"primary": view, "alice": {**own, chat.PATH: answer}, "bob": {**bob, **view}}
+            docs = sync("permissions", "sync", answers=views).documents[0]["body"]["documents"]
+            assert {doc["root_id"][-1]: len(doc["readers"]) for doc in docs} == {"7": 1, "8": 2}
+    # The bad thread is handed over although a later page fails.
+    link = f"{settings['api_endpoint']}{chat.PATH}?$skiptoken=next%2B"
+    answer = {"value": [first, second], "@odata.nextLink": link}
+    with pytest.raises(ValueError, match="_invalid"):
+        content(answer)
+    handed = []
+    with pytest.raises(ValueError, match="_invalid"):
+        for batch in scan("teams", settings, scope, known).content(None):
+            handed += batch.changes.to_pylist()
+    assert {row["root_id"][-1]: row["sections"][0]["text"] == "\0" for row in handed} == {
+        "7": True,
+        "8": False,
+    }
+    # A reader whose only reply is bad loses this thread, but the source needs proof.
+    first["replies"] = [{key: value for key, value in bad.items() if key != "replyToId"}]
+    answer = {"value": [first, second]}
+    with pytest.raises(ValueError, match="teams_message_invalid"):
+        content(answer)
+    views["alice"] = {**own, chat.PATH: answer}
+    docs = sync("permissions", "sync", answers=views).documents[0]["body"]["documents"]
+    assert {doc["root_id"][-1]: len(doc["readers"]) for doc in docs} == {"7": 1, "8": 2}
     for path, body in own.items():
         for keys, null, answer in variants(path, body):
             with subtests.test(path=path, field=keys, null=null):
                 # A channel has no history start, and Microsoft's example omits it.
-                same = keys[-1] == "visibleHistoryStartDateTime" or (
+                same = keys[-1] in {"visibleHistoryStartDateTime", "@odata.count"} or (
                     keys == ("@odata.nextLink",) and not null
                 )
                 assert readers(**{path: answer}) == ({"7", "8"} if same else set())

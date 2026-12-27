@@ -115,9 +115,13 @@ Microsoft Graph may leave out details of a message. The other threads keep synci
 | Link, team, channel, both times or the post a reply belongs to | The thread goes into [quarantine](../architecture.md#terms) and leaves search. |
 | Message type, or whether it was deleted or blocked by a policy | The thread goes into quarantine and leaves search. |
 
-A message without an ID stops the scan. When reading a whole team, a channel whose
-type is missing stays out, because it could be private. Its indexed threads are
-removed like those of a deleted channel.
+A message without an ID stops the scan. It also stops if not one message
+is complete, no reply names its post or no message has a text and its format, because
+then the whole answer is wrong. The indexed threads stay, but with `sync` the next
+permissions run withdraws every thread that it can't confirm.
+
+When reading a whole team, a channel whose type is missing stays out, because it could be
+private. Its indexed threads are removed like those of a deleted channel.
 
 ## Limits
 

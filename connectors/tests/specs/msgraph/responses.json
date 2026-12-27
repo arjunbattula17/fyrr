@@ -2,7 +2,7 @@
   "source": "https://raw.githubusercontent.com/microsoftgraph/msgraph-metadata/b6cd925918d9cdb2a6b05399c0b332aa42315681/openapi/v1.0/openapi.yaml",
   "fetched": "2026-12-26",
   "license": "MIT (see LICENSE)",
-  "projection": "Graph v1.0 GET responses for the Microsoft connectors. Flattened allOf, shortened microsoft.graph names, retained selected fields and required annotations. Nullable anyOf references use nullable on the reference. Web parts include the textWebPart fields. Graph spells the sitePage cast graph.sitePage in paths.",
+  "projection": "Graph v1.0 GET responses for the Microsoft connectors. Flattened allOf, shortened microsoft.graph names, retained selected fields and required annotations. Nullable anyOf references use nullable on the reference. Web parts include the textWebPart fields. Graph spells the sitePage cast graph.sitePage in paths. In chatMessage, eventDetail, policyViolation, mentions, messageHistory and reactions are plain objects, from.user is teamworkUserIdentity, whose userIdentityType has no list of values, and the replies annotations are OData control information that the description leaves out. The members of a channel are aadUserConversationMember.",
   "responses": {
     "/me": "user",
     "/drives/{drive-id}/root": "driveItem",
@@ -125,7 +125,9 @@
           "subject": {"type": "string", "nullable": true},
           "summary": {"type": "string", "nullable": true},
           "webUrl": {"type": "string", "nullable": true},
-          "replies": {"type": "array", "items": {"$ref": "#/components/schemas/chatMessage"}}
+          "replies": {"type": "array", "items": {"$ref": "#/components/schemas/chatMessage"}},
+          "replies@odata.count": {"type": "integer", "format": "int64", "nullable": true},
+          "replies@odata.nextLink": {"type": "string", "nullable": true}
         }
       },
       "channelIdentity": {
