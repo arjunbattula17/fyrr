@@ -14,12 +14,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Breaking
 
+- [Hide a document](docs/cli.md#hide-one-document) from every reader within 60 seconds of publication (needs v0.3.0). Upgrade all readers and writers first. While any document is hidden, readers and writers of 0.2.1 refuse policy 7.0 for the whole namespace.
+
 - Omitting `[embedding]` now creates a keyword-only namespace by default (needs v0.3.0). In 0.2 it created a vector namespace. If your connector or HTTP client supplies vectors, [add an explicit table before creating a new namespace](docs/upgrades.md#namespace-formats). Existing 0.2 vector namespaces keep working unchanged.
 
 ### Added
 
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
+- The reader accepts [MCP `2026-07-28`](docs/mcp-tools.md#transport) over HTTP and stdio without a handshake (needs v0.3.0).
 - [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
@@ -39,8 +42,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Nextcloud](docs/connectors/nextcloud.md#read-a-tree-needs-v030) can index a tree starting at a folder or the account's files root with `include_subfolders = true` (needs v0.3.0).
 - [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
 - [Google Drive](docs/connectors/google-drive.md) sources with fixed readers can index files and folders shared with a service account without domain-wide delegation (needs v0.3.0).
+- [Google Drive](docs/connectors/google-drive.md#csv-and-plain-text-needs-v030) can index UTF-8 CSV and plain text uploads. Add `csv` and `txt` to `extensions` and run a full sync once to include existing files (needs v0.3.0).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - [Outlook](docs/connectors/outlook.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
+- [Gmail](docs/connectors/gmail.md#search-attachments-needs-v030) can search attachment text with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.
 - [IMAP](docs/connectors/imap.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - [Google Calendar](docs/connectors/google-calendar.md#documents) results open the event and show how it repeats. [Outlook Calendar](docs/connectors/outlook-calendar.md#documents) shows the location and marks all-day events. The first content sync after upgrading to v0.3.0 republishes every event once. With `permissions = "sync"`, run `fyrr writer sync && fyrr writer commit` to publish the events and their rights together.
@@ -65,15 +70,20 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Filter issues](docs/mcp-tools.md#shared-connector-attributes-needs-v030) by assignee, priority or type and discover the values you can read with `list_filters` (needs v0.3.0).
 - Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).
 - Search hits and fetched records link directly to the [Jira comment](docs/connectors/jira.md#documents) you can read (needs v0.3.0).
+- Search hits and fetched records open the exact [GitHub issue comment, pull request comment or submitted review](docs/connectors/github.md#documents), including inline comments (needs v0.3.0).
+- HTTP search can show the [matching field and spelling](docs/http-search.md#matching-field) with `fields.snippet`, including fuzzy matches and array positions (needs v0.3.0).
 - [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
+- [File connectors](docs/connectors/README.md#pdf-and-office-files) show the PDF page number or Word heading in newly indexed records (needs v0.3.0).
 - [Local files](docs/connectors/local-files.md#subtitles-needs-v030) sources read `.vtt` and `.srt` subtitles in parts of about half a minute, and a result says the time (needs v0.3.0). The first content sync after the upgrade publishes the subtitle files already in the index once more; UTF-8 files that are not valid subtitles were searchable as plain text and now go to quarantine. With `permissions = "sync"`, run a permissions sync and commit as well.
+- Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint and SMB read [`.vtt` and `.srt` subtitles](docs/connectors/README.md#subtitles-needs-v030) too (needs v0.3.0). The first content sync after the upgrade adds those that are already in the folder; files that cannot be read as subtitles go to quarantine, and a source without any other readable file then fails with `no_readable_items` and deletes nothing. The files count towards the limit of 100,000 documents of a source. With `permissions = "sync"`, run a permissions sync and commit as well.
 - Release downloads include both HTTP clients and the connector SDK with SHA-256 checksums. See [client and SDK versions](docs/upgrades.md#client-and-sdk-versions).
 - Release downloads include MCP Registry and Docker MCP Catalog entries for [searching one local folder](docs/cli.md#fyrr-mcp) with Docker (needs v0.3.0).
 - [Uptime checkers](docs/operations.md#check-source-reads-with-an-uptime-checker) can use `GET /healthz` on the writer metrics listener to detect stalled source reads (needs v0.3.0).
 - The [reader metrics](docs/operations.md#how-often-do-searches-find-nothing) count tool calls by outcome, including searches that return no hits.
 - [`uvx fyrr mcp FOLDER`](docs/deployment.md#run-a-folder-with-uvx) runs without Docker on Apple silicon with macOS 12.0 or newer and on Linux x86-64 and aarch64, including WSL2 (needs v0.3.0).
 - [`fyrr mcp FOLDER`](docs/cli.md#fyrr-mcp) serves a private folder over stdio with offline keyword search and follows changes (needs v0.3.0).
+- [Versioned deletes](docs/http-write.md#versioned-deletes-needs-v030) can keep older conditional upserts from bringing back deleted documents during a configurable retention period (needs v0.3.0).
 - Writers can sync and publish text for keyword search without an embedding service. Omit `[embedding]` when you create the namespace (needs v0.3.0).
 - [Compare keyword and hybrid search](docs/local-cache.md#when-to-add-a-model) on Czech notes with a repeatable local benchmark (needs v0.3.0).
 - Readers can serve keyword-only namespaces (manifest 7.0, policy 6.0) without an embedding service. Namespaces with vectors keep their existing formats.
@@ -85,6 +95,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [S3](docs/connectors/s3.md) and [Nextcloud](docs/connectors/nextcloud.md) skip unchanged indexed files during content sync. The first run after the update reads every file again to record its version. With `permissions = "sync"`, updated files are hidden from the first content commit until the next successful permissions sync. Permission checks still download files as each reader.
 - [Google Cloud Storage](docs/connectors/gcs.md), [Azure Blob Storage](docs/connectors/azure-blob.md) and [SMB](docs/connectors/smb.md) skip unchanged indexed files during content sync. The first run after upgrade reads every file once more. With `permissions = "sync"`, run permissions sync after the content commit to restore access.
 - [Box](docs/connectors/box.md), [Dropbox](docs/connectors/dropbox.md), [OneDrive](docs/connectors/onedrive.md) and [SharePoint libraries](docs/connectors/sharepoint.md) skip unchanged indexed files during content sync. The first run after upgrade reads every file once more. With `permissions = "sync"`, run permissions sync after the content commit to restore access.
+- [SCIM changes](docs/identity.md#scim) wait for a busy namespace within their 30-second deadline (needs v0.3.0).
 - HTTP readers now allow 120 requests per minute per user or key and 1,200 per reader by default. [Group limits](docs/reader-writer.md#request-limits) apply only when configured. The log names the limit behind a `429`.
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - The examples, Helm chart and `fyrr mcp FOLDER` enable [search without accents](docs/tuning.md#the-analyzer-of-the-text) for new namespaces. Existing namespaces keep their setting. If you copy a new example over an old configuration, `writer status` warns when `namespace.analyzer.ascii_folding` differs.
@@ -100,6 +111,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- [ChatGPT connectors](docs/mcp-tools.md#chatgpt-connectors) can read matches beyond the first 64 KiB of a document (needs v0.3.0).
 - [Search as you type](docs/cli.md#search-as-you-type) keeps telemetry off the terminal, including after Esc. Redirect stderr to collect it (needs v0.3.0).
 - A [text the embedding service refuses](docs/architecture.md#when-a-model-refuses-a-text-needs-v030) is tried in smaller pieces. If it still fails, the writer quarantines the document and syncs the rest.
 - The documentation says that temporary files can outlast `writer.purge_window`.
@@ -114,6 +126,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Gmail](docs/connectors/gmail.md#large-labels-needs-v030) can import more than 9,899 messages across content syncs and skips unchanged message bodies (needs v0.3.0).
 - [IMAP](docs/connectors/imap.md#documents) and [Gmail](docs/connectors/gmail.md#documents) now index the HTML text when the plain text is blank. Together with [Outlook](docs/connectors/outlook.md#documents), they index sender and recipient names and addresses (except `Bcc`) and the sent date. Results use the time of receipt. After upgrading to v0.3.0, the next content sync republishes affected messages once and embeds them again in vector namespaces.
 - Web and OneNote quarantine unreadable pages, sync the rest and retry those pages on the next run (needs v0.3.0).
+- [OneNote](docs/connectors/onenote.md#limits) indexes pages without a title or modification time and quarantines pages without a section instead of stopping the scan (needs v0.3.0).
 - SharePoint indexes published pages without a title or modification time and quarantines pages with missing site or publication data, links or incomplete text web parts (needs v0.3.0).
 - [Outlook Calendar](docs/connectors/outlook-calendar.md#incomplete-events-needs-v030) indexes events without a subject, body or location, quarantines events without a link, version or times and leaves out events that may be private, cancelled or drafts (needs v0.3.0).
 - Permissions and members syncs recheck files awaiting a download retry after a full content sync, even when the listed version is unchanged (needs v0.3.0).

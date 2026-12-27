@@ -18,7 +18,7 @@ use fyrr_core::mcp::{
     SearchOutput, ToolError, error_codes, tools_list,
 };
 use fyrr_core::provider::SDK_SERIES;
-use fyrr_core::publication::{HistoryCut, PolicyArtifact};
+use fyrr_core::publication::{ContentManifest, HistoryCut, PolicyArtifact};
 use fyrr_core::schemas::{config_schema, filter_scalar, filter_value};
 use fyrr_core::version::Contract;
 
@@ -279,6 +279,7 @@ fn openapi() -> Value {
     // The reader counts every bounded string of a request in bytes
     // (`bounded_text`), as `tools/list` states it.
     schemas.values_mut().for_each(length_in_bytes);
+    let snippet = answers.subschema_for::<fyrr_core::mcp::Snippet>();
     let diagnostics = answers.subschema_for::<SearchDiagnostics>();
     // A report covers both stored formats. Only a keyword-only namespace
     // returns null, and the field is required in both.
@@ -294,6 +295,7 @@ fn openapi() -> Value {
         .and_then(Value::as_object_mut)
         .expect("SearchHit has properties");
     for (name, schema) in [
+        ("snippet", json!(snippet)),
         (
             "attributes",
             json!({"type": "object", "description": "Typed attributes and vector asked for in `fields`."}),
@@ -409,8 +411,7 @@ pub(super) fn schema_file<T: Contract + JsonSchema>() -> GeneratedFile {
 }
 
 /// Keep the released vector-bearing schemas byte-for-byte unchanged.
-fn vectorless_schema<T: Contract + JsonSchema>() -> GeneratedFile {
-    let version = T::VECTORLESS_VERSION.expect("a vectorless contract");
+fn vectorless_schema<T: Contract + JsonSchema>(version: fyrr_core::SchemaVersion) -> GeneratedFile {
     let mut value = contract_schema::<T>();
     value["x-fyrr-schema-version"] = json!(version);
     value["properties"]["schema_version"]["pattern"] = json!(format!("^{}[.]", version.major));
@@ -428,6 +429,37 @@ fn vectorless_schema<T: Contract + JsonSchema>() -> GeneratedFile {
     }
     GeneratedFile {
         path: format!("schemas/{}-vectorless.schema.json", T::NAME),
+        contents: pretty(&value),
+    }
+}
+
+/// The policy for either kind of namespace while at least one document is hidden.
+fn hidden_policy_schema() -> GeneratedFile {
+    let mut value = contract_schema::<PolicyArtifact>();
+    let version = PolicyArtifact::HIDDEN_VERSION;
+    value["x-fyrr-schema-version"] = json!(version);
+    value["properties"]["schema_version"]["pattern"] = json!(format!("^{}[.]", version.major));
+    value["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("hidden_documents"));
+    value["properties"]["hidden_documents"] = json!({
+        "type":"array", "minItems":1, "maxItems":PolicyArtifact::MAX_HIDDEN_DOCUMENTS,
+        "uniqueItems":true, "items":schema::<fyrr_core::mcp::DocumentKey>()
+    });
+    let mut rows = schema::<fyrr_core::publication::HiddenRows>();
+    rows["properties"]["dataset_version"]["minimum"] = json!(1);
+    rows["properties"]["ranges"]["maxItems"] =
+        json!(fyrr_core::publication::HiddenRows::MAX_RANGES);
+    rows["properties"]["ranges"]["uniqueItems"] = json!(true);
+    value["properties"]["hidden_rows"] = rows;
+    let settings = &mut value["$defs"]["NamespaceSettings"];
+    let profile = settings["properties"]["embedding"].take();
+    settings["properties"]["embedding"] = json!({"anyOf":[profile, {"type":"null"}]});
+    settings["if"] = json!({"properties":{"embedding":{"type":"null"}}});
+    settings["then"] = json!({"properties":{"vectors":{"maxProperties":0}}});
+    GeneratedFile {
+        path: "schemas/policy-artifact-hidden.schema.json".into(),
         contents: pretty(&value),
     }
 }
@@ -457,8 +489,13 @@ pub(super) fn generated_files() -> Vec<GeneratedFile> {
     sort_keys(&mut arrow);
     let mut files = published_files(&arrow);
     files.extend(crate::common::for_each_contract!(schema_file));
-    files.push(vectorless_schema::<fyrr_core::publication::ContentManifest>());
-    files.push(vectorless_schema::<PolicyArtifact>());
+    files.push(vectorless_schema::<ContentManifest>(
+        ContentManifest::VECTORLESS_VERSION,
+    ));
+    files.push(vectorless_schema::<PolicyArtifact>(
+        PolicyArtifact::VECTORLESS_VERSION,
+    ));
+    files.push(hidden_policy_schema());
     for (published, shipped) in SDK_COPIES {
         let contents = files
             .iter()
@@ -527,6 +564,8 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
                 fixed_grants: Default::default(),
                 row_acl_sequence: None,
                 retired_sources: Default::default(),
+                hidden_documents: Default::default(),
+                hidden_rows: None,
                 read_only: false,
             }))
             .unwrap_or_else(|_| unreachable!("JSON serialization is UTF-8")),

@@ -5,13 +5,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import KeepAliveHandler, Serving
-from file_scans import check_blank_retry, scan
+from file_scans import TALK, check_blank_retry, scan, talk_sections
 from test_box import FILE as BOX
 from test_dropbox import DOWNLOAD, FOLDER, LIST, file, metadata
 from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
 from test_sharepoint import LIST as PAGES
 
 from fyrr_connectors import _delegated, _http, _snapshot
+from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.validate import MAX_CURSOR_BYTES
 
 SCOPES = {
@@ -43,30 +44,32 @@ def folder(request, monkeypatch):
         *,
         first_body=b"x",
         blank=(),
+        empty=(),
         bad=(),
         blocked=0,
         other_version="9",
         local=False,
     ):
         bodies.clear()
-        bodies["1"] = first_body
+        bodies["1"] = TALK if name.endswith("talk.vtt") else first_body
         bodies.update(dict.fromkeys(map(str, blank), b" "))
         bodies.update(dict.fromkeys(map(str, bad), b"\xff"))
         items.clear()
         for n in range(1, count + 1):
             key = str(n)
             title = name if n == 1 else f"{n}.txt"
+            length = 0 if n in empty else len(TALK) if title.endswith("talk.vtt") else 1
             tag = version if n == 1 else other_version
             if provider == "box":
-                item = dict(BOX, id=key, name=title, file_version={"id": tag}, size=1)
+                item = dict(BOX, id=key, name=title, file_version={"id": tag}, size=length)
             elif provider == "dropbox":
-                item = file(title, id="id:" + key, rev=tag * 64, size=1)
+                item = file(title, id="id:" + key, rev=tag * 64, size=length)
             else:
                 item = dict(
                     graph,
                     id=key,
                     name=title,
-                    size=1,
+                    size=length,
                     eTag=tag,
                     webUrl=link if n == 1 else URL + f"/{n}",
                 )
@@ -170,6 +173,24 @@ def folder(request, monkeypatch):
             return scan(provider, settings, scope, known, readers=readers, **kwargs)
 
         yield provider, populate, source, known, calls, denied
+
+
+def test_subtitles(folder):
+    provider, populate, source, _, calls, _ = folder
+
+    def content():
+        return [row for batch in source().content(None) for row in rows_to_json(batch.changes)]
+
+    populate(2, name="talk.vtt")
+    talk, text = content()
+    assert talk["sections"] == talk_sections("talk.vtt")
+    assert text["sections"] == [{"text": "2.txt\n\nx"}]
+    populate(2, name="empty.SRT", empty=[1])
+    assert content() == [text]
+    assert ("download", "1") not in calls
+    if provider == "box":
+        populate(1, name="\ud83dtalk.vtt")
+        assert content()[0]["sections"] == talk_sections("?talk.vtt")
 
 
 def test_file_revisions(folder, monkeypatch):

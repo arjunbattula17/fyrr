@@ -22,14 +22,14 @@ def graph(scope, resources, denied=(403, "accessDenied")):
     def error(status, code):
         return status, {"error": {"code": code, "message": ""}}
 
-    files = "drive_id" in scope or "site_id" in scope
+    typed = scope.keys() & {"drive_id", "section_id", "site_id"}
 
     def answer(request):
         if request.path == "/v1.0/me":
             me = {"id": IDS[request.user], "accountEnabled": True, "userType": "Member"}
             # Graph returns the last two only on $select.
             selected = {name: me[name] for name in request.query.get("$select", "id").split(",")}
-            if files:
+            if typed:
                 selected["@odata.type"] = "#microsoft.graph.user"
             return 200, selected
         if not request.allowed:
@@ -43,7 +43,7 @@ def graph(scope, resources, denied=(403, "accessDenied")):
             return 200, body.encode(), {"Content-Type": "text/html"}
         return 200, body
 
-    unauthorized = error(401, "InvalidAuthenticationToken")[1] if files else None
+    unauthorized = error(401, "InvalidAuthenticationToken")[1] if typed else None
     with provider(answer, unauthorized=unauthorized) as service:
         settings = {
             "api_endpoint": service.endpoint,
