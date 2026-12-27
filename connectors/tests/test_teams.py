@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from test_onedrive import graph_object
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -23,13 +24,15 @@ STAMP = "2026-03-01T10:00:00Z"
 
 def message(identity, parent=None, channel=CHANNEL):
     return {
+        "@odata.type": "#microsoft.graph.chatMessage",
         "id": identity,
-        "channelIdentity": {"teamId": TEAM, "channelId": channel},
+        "channelIdentity": graph_object("channelIdentity", teamId=TEAM, channelId=channel),
         "replyToId": parent,
         "messageType": "message",
         "deletedDateTime": None,
+        "policyViolation": None,
         "subject": None if parent else "Přehled",
-        "body": {"contentType": "html", "content": "<p>修<b>正</b> &amp; 🦊</p>"},
+        "body": graph_object("itemBody", contentType="html", content="<p>修<b>正</b> &amp; 🦊</p>"),
         "createdDateTime": STAMP,
         "lastModifiedDateTime": STAMP,
         "webUrl": f"https://teams.microsoft.com/l/message/{quote(channel, safe='')}/{identity}",
@@ -54,6 +57,9 @@ def teams(monkeypatch):
             auth = self.headers.get("Authorization")
             if auth not in ("Bearer primary", "Bearer alice", "Bearer bob"):
                 return self.send_json(401, {})
+            answers = view.get("answers", {}).get(auth.removeprefix("Bearer "), {})
+            if url.path in answers:
+                return self.send_json(200, answers[url.path])
             alice = auth == "Bearer alice"
             bob = auth == "Bearer bob"
             state = view if alice else {}
@@ -129,12 +135,15 @@ def teams(monkeypatch):
             *,
             alice=None,
             post=None,
+            answers=None,
+            channel=CHANNEL,
             limits=testkit.DEFAULT_LIMITS,
             **changes,
         ):
             view.clear()
             view.update(alice or {})
             view["post"] = post or {}
+            view["answers"] = answers or {}
             reply.update(changes)
             return testkit.run_sync(
                 "teams",
@@ -149,7 +158,7 @@ def teams(monkeypatch):
                 },
                 permissions=permissions,
                 limits=limits,
-                scope={"team_id": TEAM.upper(), "channel_id": CHANNEL},
+                scope={"team_id": TEAM.upper()} | ({"channel_id": channel} if channel else {}),
                 readers=["grp:ops"],
             )
 
@@ -197,7 +206,7 @@ def test_channel_posts_and_replies(teams):
         ({"webUrl": message("82")["webUrl"]}, "scope_mismatch"),
         ({"replyToId": "8"}, "scope_mismatch"),
         ({"id": "../9"}, "message_invalid"),
-        ({"body": {"contentType": "text", "content": None}}, "message_invalid"),
+        ({"body": {"contentType": "text", "content": 1}}, "message_invalid"),
         ({"deletedDateTime": "invalid"}, "timestamp_invalid"),
     ],
 )
@@ -274,6 +283,7 @@ def test_whole_team(monkeypatch):
                             dict(id="19:p@thread.tacv2", membershipType="private"),
                             dict(id="19:s@thread.tacv2", membershipType="shared"),
                             dict(id="19:u@thread.tacv2", membershipType="unknownFutureValue"),
+                            dict(id="19:t@thread.tacv2", membershipType="unTyped"),
                         ]
                     },
                 )
@@ -284,8 +294,6 @@ def test_whole_team(monkeypatch):
             }:
                 return self.send_json(400, {})
             posts = [dict(message(str(i), channel=channel), replies=[]) for i in range(50)]
-            if broken == "replies":
-                del posts[0]["replies"]
             if broken == "short":
                 posts[0]["replies@odata.count"] = 1
             if broken == "link":
@@ -326,7 +334,7 @@ def test_whole_team(monkeypatch):
         calls.clear()
         assert not list(scan()) and len(calls) == 3
         channels[0] = "19:new@thread.tacv2"
-        for broken in ("channels", "messages", "replies", "short", "link"):
+        for broken in ("channels", "messages", "short", "link"):
             with pytest.raises(ValueError, match=r"graph_(response|next_link)_invalid"):
                 for row in scan():
                     assert row["op"] != "delete", broken

@@ -1,8 +1,9 @@
-"""OneDrive and SharePoint Graph v1.0 responses, including both loopback servers."""
+"""Graph v1.0 responses of the Microsoft connectors, including the loopback servers."""
 
 import json
 import re
 from copy import deepcopy
+from importlib import import_module
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -10,6 +11,7 @@ import pytest
 import requests
 import test_onedrive as od
 import test_sharepoint as sp
+import test_teams as chat
 from fake_http import JsonHandler
 from file_scans import scan
 from jsonschema import Draft7Validator
@@ -18,6 +20,7 @@ from fyrr_connectors import testkit
 
 onedrive_graph = od.graph
 sharepoint_graph = sp.graph
+teams_graph = chat.teams
 
 
 def strict(field):
@@ -246,6 +249,159 @@ def test_sharepoint_optional_fields(sharepoint_graph, subtests, answers):
         responses[path] = original
 
 
+def teams_page():
+    graph = od.graph_object
+    kind = "application/vnd.microsoft.card.hero"
+    card = graph("chatMessageAttachment", contentType=kind, content='{"title": "Rozvrh"}')
+    user = graph("teamworkUserIdentity", displayName="Jiří")
+    bot = graph("identity", displayName="Liška")
+    reply = {
+        **chat.message("81", "7"),
+        "lastModifiedDateTime": "2026-03-02T10:00:00Z",
+        "body": graph("itemBody", contentType="text", content="<OK>"),
+        "from": graph("chatMessageFromIdentitySet", application=bot, user=None),
+    }
+    post = {
+        **chat.message("7"),
+        "chatId": None,
+        "lastModifiedDateTime": "2026-03-02T10:00:00Z",
+        "from": graph("chatMessageFromIdentitySet", user=user),
+        "attachments": [card],
+        "replies": [reply],
+    }
+    return {"value": [post, {**chat.message("8"), "replies": []}]}
+
+
+def test_teams_optional_fields(teams_graph, subtests, answers):
+    sync, prefix = teams_graph
+    page = teams_page()
+    member = od.graph_object(
+        "aadUserConversationMember",
+        roles=[],
+        tenantId=chat.TENANT,
+        userId=chat.ALICE,
+        visibleHistoryStartDateTime="0001-01-01T00:00:00Z",
+    )
+    own = {
+        "/v1.0/me": od.graph_object("user", id=chat.ALICE, accountEnabled=True, userType="Member"),
+        chat.BASE: od.graph_object(
+            "channel", id=chat.CHANNEL, tenantId=chat.TENANT, membershipType="standard"
+        ),
+        chat.BASE + "/allMembers": {"value": [member, {**member, "userId": chat.BOB}]},
+    }
+    replies = {chat.PATH + "/7/replies": {"value": page["value"][0]["replies"]}}
+    full = {chat.PATH: page, **replies}
+    bob = {**own, "/v1.0/me": {**own["/v1.0/me"], "id": chat.BOB}, **full}
+
+    def content(answer):
+        views = {"primary": {**full, chat.PATH: answer}}
+        rows = sync("content", answers=views).documents[0]["body"]["changes"]
+        return {row["root_id"].rpartition(":")[2]: row for row in rows}
+
+    def readers(**view):
+        views = {"primary": full, "alice": {**own, **full, **view}, "bob": bob}
+        docs = sync("permissions", "sync", answers=views).documents[0]["body"]["documents"]
+        alice, other = (f"usr:{prefix}{user}" for user in (chat.ALICE, chat.BOB))
+        assert len(docs) == 2 and all(other in doc["readers"] for doc in docs)
+        return {doc["root_id"].rpartition(":")[2] for doc in docs if alice in doc["readers"]}
+
+    complete = content(page)
+    post, reply = [section["text"] for section in complete["7"]["sections"]]
+    assert post == f"Jiří · {chat.STAMP}\nPřehled\n\n修正 & 🦊\nRozvrh"
+    assert reply == f"Liška · {chat.STAMP}\n<OK>"
+    assert readers() == {"7", "8"}
+    edits = {
+        "subject": [("Přehled\n\n", "")],
+        "createdDateTime": [(chat.STAMP, "2026-03-02T10:00:00Z")],
+        "from": [("Jiří", "unknown"), ("Liška", "unknown")],
+        "body": [("修正 & 🦊\n", ""), ("\n<OK>", "")],
+        "attachments": [("\nRozvrh", "")],
+    }
+    edits["displayName"] = edits["from"]
+    edits["user"], edits["application"] = edits["from"][:1], edits["from"][1:]
+    for keys, null, answer in variants(chat.PATH, page):
+        with subtests.test(field=keys, null=null):
+            error = incomplete(keys, null)
+            if keys[-1] == "id":
+                # A message without an ID could be any of the indexed ones.
+                error = "teams_message_invalid"
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    content(answer)
+                assert not readers(**{chat.PATH: answer})
+                continue
+            rows = content(answer)
+            assert rows["8"] == complete["8"]
+            same = rows.get("7") == complete["7"]
+            assert readers(**{chat.PATH: answer}) == ({"7", "8"} if same else {"8"})
+            field, nested = keys[-1], "replies" in keys[:-1]
+            unknown = {"deletedDateTime", "messageType", "policyViolation"}
+            if (
+                field in {"channelIdentity", "channelId", "teamId", "webUrl"}
+                or (field in unknown and not null)
+                or (field == "replyToId" and nested)
+            ):
+                texts = ["\0"]
+            else:
+                if field in {"content", "contentType"}:
+                    field = "attachments" if "attachments" in keys else "body"
+                changes = edits.get(field, [])
+                if keys[-1] == "contentType" and field == "body":
+                    changes = [("\n<OK>", "")]
+                texts = [post, reply]
+                for old, new in changes:
+                    texts[nested] = texts[nested].replace(old, new)
+            assert [s["text"] for s in rows["7"]["sections"]] == texts
+    undated = {"createdDateTime": None, "lastModifiedDateTime": None}
+    for old in ((0,), (1,), (0, 1)):
+        answer = deepcopy(page)
+        thread = [answer["value"][0], *answer["value"][0]["replies"]]
+        for index in old:
+            thread[index].update(undated)
+        row = content(answer)["7"]
+        assert row["sections"][0]["text"] == "\0"
+        assert bool(row["metadata"].get("updated_at")) == (len(old) == 1)
+    for path, body in own.items():
+        for keys, null, answer in variants(path, body):
+            with subtests.test(path=path, field=keys, null=null):
+                # A channel has no history start, and Microsoft's example omits it.
+                same = keys[-1] == "visibleHistoryStartDateTime" or (
+                    keys == ("@odata.nextLink",) and not null
+                )
+                assert readers(**{path: answer}) == ({"7", "8"} if same else set())
+
+
+@pytest.mark.usefixtures("answers")
+def test_teams_optional_channels(teams_graph, subtests):
+    sync, _ = teams_graph
+    other = "19:xyz@thread.tacv2"
+    listing = chat.BASE.rpartition("/")[0]
+    page = {
+        "value": [
+            od.graph_object("channel", id=channel, membershipType="standard")
+            for channel in (chat.CHANNEL, other)
+        ]
+    }
+    posts = {
+        f"{listing}/{channel}/messages": {
+            "value": [{**chat.message("7", channel=channel), "replies": []}]
+        }
+        for channel in (chat.CHANNEL, other)
+    }
+    for keys, null, answer in variants(listing, page):
+        with subtests.test(field=keys, null=null):
+            views = {"primary": {**posts, listing: answer}}
+            error = "teams_channel_invalid" if keys[-1] == "id" else incomplete(keys, null)
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    sync("content", channel=None, answers=views)
+                continue
+            rows = sync("content", channel=None, answers=views).documents[0]["body"]["changes"]
+            # A channel of an unknown type could be private.
+            hidden = keys[-1] == "membershipType"
+            assert [row["metadata"]["project"] for row in rows] == [chat.CHANNEL, other][hidden:]
+
+
 @pytest.mark.usefixtures("answers")
 def test_delegated_evidence(sharepoint_graph, subtests):
     responses = sharepoint_graph.responses
@@ -297,12 +453,10 @@ def test_delegated_evidence(sharepoint_graph, subtests):
                         assert doc.readers  # Quarantining a page leaves the library readable.
 
 
-@pytest.mark.parametrize("provider", ["onedrive", "sharepoint"])
+@pytest.mark.parametrize("provider", ["onedrive", "sharepoint", "teams"])
 def test_simulated_answers(provider, monkeypatch, tmp_path, answers):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))
-    from live_simulated import onedrive, sharepoint
-
-    module = onedrive if provider == "onedrive" else sharepoint
+    module = import_module("live_simulated." + provider)
     with module.fixture(tmp_path, "東京") as (settings, scope, env, reader, revoke, restore):
         for key, value in env.items():
             monkeypatch.setenv(key, value)

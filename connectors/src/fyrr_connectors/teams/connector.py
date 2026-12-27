@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Self
 from urllib.parse import unquote, urlsplit
 
@@ -96,26 +96,33 @@ def _cards(item: dict) -> Iterator[str]:
 @dataclass(frozen=True)
 class _Message:
     created: datetime
-    modified: datetime
+    modified: datetime | None
     label: str
     title: str
     body: str
 
 
+def _optional(value, kind):
+    if value is not None and not isinstance(value, kind):
+        raise ValueError("teams_message_invalid")
+    return value
+
+
 def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | None:
-    match item:
-        case {
-            "id": str(identity),
-            "channelIdentity": {"teamId": str(team), "channelId": str(channel)},
-            "replyToId": reply_to,
-            "messageType": str(kind),
-            "deletedDateTime": (str() | None) as deleted,
-        } if identity.isascii() and identity.isdecimal():
-            pass
-        case _:
-            raise ValueError("teams_message_invalid")
-    team = team.lower()
-    if team != scope.team_id.lower() or channel != scope.channel_id or reply_to != parent:
+    identity = item.get("id")
+    if not isinstance(identity, str) or not identity.isascii() or not identity.isdecimal():
+        raise ValueError("teams_message_invalid")
+    place = _optional(item.get("channelIdentity"), dict) or {}
+    team = _optional(place.get("teamId"), str)
+    channel = _optional(place.get("channelId"), str)
+    reply_to = _optional(item.get("replyToId"), str)
+    kind = _optional(item.get("messageType"), str)
+    deleted = _optional(item.get("deletedDateTime"), str)
+    if (
+        (team is not None and team.lower() != scope.team_id.lower())
+        or channel not in (None, scope.channel_id)
+        or reply_to not in (None, parent)
+    ):
         raise ValueError("teams_scope_mismatch")
     if deleted is not None:
         _timestamp(deleted)
@@ -129,45 +136,57 @@ def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | 
         or item.get("chatId") is not None
     ):
         return None
-    match item:
-        case {
-            "messageType": "message",
-            "webUrl": str(url),
-            "lastModifiedDateTime": str(modified),
-            "body": {"contentType": ("html" | "text") as format_, "content": str(body)},
-        } if url.startswith("https://teams.microsoft.com/l/message/"):
-            pass
-        case _:
-            raise ValueError("teams_message_invalid")
+    url = _optional(item.get("webUrl"), str)
+    body = _optional(item.get("body"), dict) or {}
+    content = _optional(body.get("content"), str) or ""
+    subject = _optional(item.get("subject"), str)
+    modified = _optional(item.get("lastModifiedDateTime"), str)
+    created = _optional(item.get("createdDateTime"), str) or modified
+    modified = modified or created
     if (
-        unquote(urlsplit(url).path) != f"/l/message/{channel}/{identity}"
+        kind not in (None, "message")
+        or body.get("contentType") not in (None, "html", "text")
+        or (url is not None and not url.startswith("https://teams.microsoft.com/l/message/"))
+    ):
+        raise ValueError("teams_message_invalid")
+    if url is not None and (
+        unquote(urlsplit(url).path) != f"/l/message/{scope.channel_id}/{identity}"
         or any(c.isspace() or not c.isprintable() for c in url)
         or "#" in url
         or "\\" in url
     ):
         raise ValueError("teams_scope_mismatch")
-    subject = item.get("subject")
-    if not isinstance(subject, str | None):
-        raise ValueError("teams_message_invalid")
+    if (
+        url is None
+        or kind is None
+        or not item.keys() >= {"deletedDateTime", "policyViolation"}
+        or modified is None
+        or team is None
+        or channel is None
+        or (parent is not None and reply_to is None)
+    ):
+        stamp = _timestamp(modified) if modified else None
+        first = stamp or datetime.fromtimestamp(0, UTC)
+        return _Message(first, stamp, "", f"Teams message {identity}", "\0")
     match item.get("from"):
         case {"user": {"displayName": str(name)}} | {"application": {"displayName": str(name)}}:
             author = _fit(name, 256)
         case _:
             author = None
-    created = item.get("createdDateTime", modified)
-    body = text(body) if format_ == "html" else body
-    body = "\n".join(filter(None, [body, *_cards(item)]))
+    if body.get("contentType") != "text":
+        content = text(content)
+    content = "\n".join(filter(None, [content, *_cards(item)]))
     if subject and subject.strip():
-        body = subject.strip() + ("\n\n" + body if body else "")
+        content = subject.strip() + ("\n\n" + content if content else "")
     byline = f"{author or 'unknown'} · {created}"
-    body = body.encode("utf-8", "replace").decode()
-    title = body.strip().partition("\n")[0] or f"Teams message {identity}"
+    content = content.encode("utf-8", "replace").decode()
+    title = content.strip().partition("\n")[0] or f"Teams message {identity}"
     return _Message(
         _timestamp(created),
         _timestamp(modified),
         f"{url} · {byline}",
         title,
-        f"{byline}\n{body}" if body.strip() else byline,
+        f"{byline}\n{content}" if content.strip() else byline,
     )
 
 
@@ -237,8 +256,8 @@ def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> 
         return None
     parent = post["id"]
     page = None
-    if expanded:
-        page = {"value": post.get("replies")}
+    if expanded and "replies" in post:
+        page = {"value": post["replies"]}
         for key in ("@odata.nextLink", "@odata.count", "@odata.deltaLink"):
             if "replies" + key in post:
                 page[key] = post["replies" + key]
@@ -252,7 +271,7 @@ def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> 
             raise ValueError("teams_message_invalid")
         seen.add(reply["id"])
         if message:
-            modified = max(modified, message.modified)
+            modified = max(filter(None, (modified, message.modified)), default=None)
             size += len(message.body.encode())
             if size <= limit:
                 messages.append(message)
@@ -273,10 +292,11 @@ def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> 
             )
         )
     channel = scope.channel_id
+    root = f"teams:{scope.team_id.lower()}:{channel}:{parent}"
     return _Thread(
-        root_id=f"teams:{scope.team_id.lower()}:{channel}:{parent}",
+        root_id=root,
         source_type="teams-message",
-        source_uri=post["webUrl"],
+        source_uri=post.get("webUrl") or root,
         title=first.title,
         text="",
         sections=sections,
@@ -318,7 +338,8 @@ class Teams(GraphSnapshot[Scope]):
                 not isinstance(channel, str)
                 or not channel
                 or channel in seen
-                or kind not in ("standard", "private", "shared", "unknownFutureValue")
+                or kind
+                not in (None, "standard", "private", "shared", "unTyped", "unknownFutureValue")
             ):
                 raise ValueError("teams_channel_invalid")
             seen.add(channel)
