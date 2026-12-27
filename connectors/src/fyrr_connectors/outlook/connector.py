@@ -47,13 +47,13 @@ class _Message(MailDocument):
         return replace(row, source_revision=revision)
 
 
-def _visible(item: dict) -> bool | None:
+def _visible(item: dict) -> tuple[bool | None, bool]:
     if not isinstance(item.get("isDraft"), bool | None):
         raise ValueError("outlook_draft_invalid")
     if item.get("isDraft"):
-        return False
+        return False, False
     if "singleValueExtendedProperties" not in item:
-        return None
+        return None, False
     props = item["singleValueExtendedProperties"]
     if not isinstance(props, list) or "singleValueExtendedProperties@odata.nextLink" in item:
         raise ValueError("outlook_visibility_invalid")
@@ -85,7 +85,7 @@ def _visible(item: dict) -> bool | None:
             raise ValueError("outlook_visibility_invalid")
     if not has_class and not unknown:
         raise ValueError("outlook_visibility_invalid")
-    return None if visible and unknown else visible
+    return None if visible and unknown else visible, not unknown
 
 
 def _timestamp(raw: str) -> datetime:
@@ -196,9 +196,9 @@ class Outlook(AttachmentSnapshot[TokenSettings, Scope], GraphSnapshot[Scope]):
                     raise ValueError("outlook_message_invalid")
                 if item.get("parentFolderId") not in (None, scope.folder_id):
                     raise ValueError("outlook_folder_mismatch")
-                visible = _visible(item)
+                visible, complete = _visible(item)
                 unclear = unclear or visible is None
-                proven = proven or (visible is not None and not item.get("isDraft"))
+                proven = proven or complete
                 body = item.get("body")
                 if (
                     textless is not None

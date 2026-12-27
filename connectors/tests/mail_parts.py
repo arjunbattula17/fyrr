@@ -5,7 +5,14 @@ from itertools import product
 
 
 def _person(address, name=""):
-    return {"emailAddress": {"name": name, "address": address}}
+    return {
+        "@odata.type": "#microsoft.graph.recipient",
+        "emailAddress": {
+            "@odata.type": "#microsoft.graph.emailAddress",
+            "name": name,
+            "address": address,
+        },
+    }
 
 
 def headers():

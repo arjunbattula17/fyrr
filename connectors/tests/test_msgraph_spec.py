@@ -286,6 +286,9 @@ def mail_answers():
 
 
 def test_outlook_optional_fields(outlook_graph, mail, subtests, answers):
+    # The usual answers of the other tests match the description too.
+    outlook_graph("content")
+    outlook_graph("permissions", toRecipients=[])
     full = mail_answers()
     folder, listing, item, files, file = full
     alice, bob = (f"{n * 8}-{n * 4}-4444-8444-{n * 12}" for n in "45")
@@ -362,27 +365,32 @@ def test_outlook_optional_fields(outlook_graph, mail, subtests, answers):
                 elif keys != ("@odata.nextLink",):
                     texts = [text]
                 assert [s["text"] for s in rows["AAkx"]["sections"]] == texts
-    for keys, error in (
-        (("isDraft",), "visibility"),
-        (("parentFolderId",), "visibility"),
-        (("singleValueExtendedProperties",), "visibility"),
-        (("body",), "message"),
-        (("body", "singleValueExtendedProperties"), "visibility"),
-    ):
-        page = {
-            "value": [
-                {key: value for key, value in message.items() if key not in keys}
-                for message in full[listing]["value"]
-            ]
-        }
-        with subtests.test(missing_everywhere=keys):
-            assert not readers(**{listing: page})
-            # A token for Mail.ReadBasic must not empty the index.
-            with pytest.raises(ValueError, match=f"outlook_{error}_invalid"):
-                content(**{listing: page})
     message, sibling = full[listing]["value"]
-    private = {**message["singleValueExtendedProperties"][0], "value": "2"}
-    hidden = {**message, "singleValueExtendedProperties": [private, ol.CLASS]}
+    normal, note = message["singleValueExtendedProperties"]
+    private = {**normal, "value": "2"}
+    hidden = {**message, "id": "hidden", "singleValueExtendedProperties": [private, note]}
+    for changes, error in (
+        ({"isDraft": "omit"}, "visibility"),
+        ({"parentFolderId": "omit"}, "visibility"),
+        ({"singleValueExtendedProperties": "omit"}, "visibility"),
+        ({"singleValueExtendedProperties": None}, "visibility"),
+        ({"body": "omit"}, "message"),
+        ({"body": "omit", "singleValueExtendedProperties": "omit"}, "visibility"),
+    ):
+        # A private message that lacks the same field proves nothing.
+        for items in ([message, sibling], [message, sibling, hidden]):
+            page = {"value": deepcopy(items)}
+            for item in page["value"]:
+                for key, value in changes.items():
+                    if value == "omit":
+                        del item[key]
+                    else:
+                        item[key][-1]["value"] = None
+            with subtests.test(missing_everywhere=changes, messages=len(items)):
+                assert not readers(**{listing: page})
+                # A token for Mail.ReadBasic must not empty the index.
+                with pytest.raises(ValueError, match=f"outlook_{error}_invalid"):
+                    content(**{listing: page})
     # The private message still shows that the token can read texts.
     rows = content(**{listing: {"value": [hidden, {**sibling, "body": None}]}})
     assert list(rows) == ["AAkX"] and rows["AAkX"]["sections"] == [{"text": "Přehled"}]
