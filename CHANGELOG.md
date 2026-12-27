@@ -66,6 +66,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Search the 30 newest comments and replies on each [Linear issue](docs/connectors/linear.md#documents) and follow a result to the comment (needs v0.3.0).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
 - The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.
+- Search [Granola](docs/connectors/granola.md) meeting summaries and transcripts with fixed readers and open the original note (needs v0.3.0).
 - [Mattermost](docs/connectors/mattermost.md) indexes threads and conversations in selected public channels with fixed readers (needs v0.3.0).
 - [Paperless-ngx](docs/connectors/paperless-ngx.md) makes scanned documents searchable by their latest OCR text, correspondent, type, tags and date with fixed readers (needs v0.3.0).
 - Search [your own documents and assignments](docs/mcp-tools.md#find-your-own-documents-needs-v030) with `me` using linked accounts (needs v0.3.0).
@@ -132,6 +133,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [OneNote](docs/connectors/onenote.md#limits) indexes pages without a title or modification time and quarantines pages without a section instead of stopping the scan (needs v0.3.0).
 - SharePoint indexes published pages without a title or modification time and quarantines pages with missing site or publication data, links or incomplete text web parts (needs v0.3.0).
 - [Teams](docs/connectors/teams.md#incomplete-messages-needs-v030) indexes messages without a subject, text or author, quarantines threads without a link or with a message that may be deleted or blocked by a policy, and leaves out channels of an unknown type instead of stopping the scan (needs v0.3.0).
+- [Outlook](docs/connectors/outlook.md#incomplete-messages-needs-v030) indexes messages without a text by their subject and headers, quarantines messages without a link, version, received date or text format and leaves out messages that may be private, hidden or drafts instead of stopping the scan (needs v0.3.0).
 - [Outlook Calendar](docs/connectors/outlook-calendar.md#incomplete-events-needs-v030) indexes events without a subject, body or location, quarantines events without a link, version or times and leaves out events that may be private, cancelled or drafts (needs v0.3.0).
 - Permissions and members syncs recheck files awaiting a download retry after a full content sync, even when the listed version is unchanged (needs v0.3.0).
 - OneDrive and SharePoint quarantine unreadable files, sync the rest and retry failed downloads on the next content sync (needs v0.3.0).

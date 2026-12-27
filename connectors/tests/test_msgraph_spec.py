@@ -12,6 +12,7 @@ import pytest
 import requests
 import test_onedrive as od
 import test_onenote as note
+import test_outlook as ol
 import test_outlook_calendar as oc
 import test_sharepoint as sp
 import test_teams as chat
@@ -21,8 +22,10 @@ from jsonschema import Draft7Validator
 
 from fyrr_connectors import testkit
 
+mail = ol.mail
 calendar_graph = oc.graph
 onedrive_graph = od.graph
+outlook_graph = ol.outlook
 onenote_graph = note.graph
 sharepoint_graph = sp.graph
 teams_graph = chat.teams
@@ -506,6 +509,168 @@ def test_teams_optional_channels(teams_graph, subtests):
             assert [row["metadata"]["project"] for row in rows] == [chat.CHANNEL, other][hidden:]
 
 
+def mail_answers():
+    graph = od.graph_object
+
+    def person(name, address):
+        return graph("recipient", emailAddress=graph("emailAddress", name=name, address=address))
+
+    normal = graph("singleValueLegacyExtendedProperty", id="Integer 0x0036", value="0")
+    message = {
+        **ol.MESSAGE,
+        "id": "AAkx",
+        "from": person("Jiří", "jiri@example.org"),
+        "toRecipients": [person("Tým", "team@example.org")],
+        "ccRecipients": [person("Eva", "eva@example.org")],
+        "sentDateTime": "2024-01-01T00:00:00Z",
+        "hasAttachments": True,
+        "singleValueExtendedProperties": [normal, ol.CLASS],
+    }
+    file = {**ol._file("A", b"first"), "lastModifiedDateTime": "2024-01-01T00:00:00Z"}
+    listed = {key: value for key, value in file.items() if key != "contentBytes"}
+    folder = f"/v1.0/users/{ol.MAILBOX}/mailFolders/AAMk%2B%2FA%3D"
+    item = folder + "/messages/AAkx"
+    keys = ("@odata.type", "id", "parentFolderId", "changeKey")
+    return {
+        folder: graph("mailFolder", id=ol.FOLDER, isHidden=False),
+        folder + "/messages": {
+            "value": [message, deepcopy({**ol.MESSAGE, "hasAttachments": False})]
+        },
+        item: {key: message[key] for key in keys},
+        item + "/attachments": {"value": [listed]},
+        item + "/attachments/A": file,
+    }
+
+
+def test_outlook_optional_fields(outlook_graph, mail, subtests, answers):
+    # The usual answers of the other tests match the description too.
+    outlook_graph("content")
+    outlook_graph("permissions", toRecipients=[])
+    full = mail_answers()
+    folder, listing, item, files, file = full
+    alice, bob = (f"{n * 8}-{n * 4}-4444-8444-{n * 12}" for n in "45")
+    own = od.graph_object("user", id=alice, accountEnabled=True)
+
+    def run(kind, token="test-token", **changes):
+        views = {(user, path): full[path] for user in ("test-token", alice, bob) for path in full}
+        views.update({(token, path): body for path, body in changes.items()})
+        mail["answers"] = views
+        return outlook_graph(kind, enabled=True).documents[0]["body"]
+
+    def content(**changes):
+        rows = run("content", **changes)["changes"]
+        return {row["root_id"].rpartition(":")[2]: row for row in rows}
+
+    def readers(**changes):
+        docs = run("permissions", alice, **changes)["documents"]
+        assert len(docs) == 2
+        assert all(any(r.endswith(bob) for r in doc["readers"]) for doc in docs)
+        return {
+            doc["root_id"].rpartition(":")[2]
+            for doc in docs
+            if any(r.endswith(alice) for r in doc["readers"])
+        }
+
+    complete = content()
+    header = {
+        "from": "From: Jiří <jiri@example.org>\n",
+        "toRecipients": "To: Tým <team@example.org>\n",
+        "ccRecipients": "Cc: Eva <eva@example.org>\n",
+        "sentDateTime": "Date: 2024-01-01T00:00:00Z\n",
+    }
+    body = "\na < b & 東京"
+    text = "Přehled\n\n" + "".join(header.values()) + body
+    attached = "Attachment A · Přehled 1.txt\nfirst"
+    assert [s["text"] for s in complete["AAkx"]["sections"]] == [text, attached]
+    assert readers() == {"AAkx", "AAkX"}
+    for path in (listing, item, files, file):
+        for keys, null, answer in variants(path, full[path]):
+            with subtests.test(path=path, field=keys, null=null):
+                field = keys[2:] if keys[:2] == ("value", 0) else keys
+                error = incomplete(keys, null) if path == listing else None
+                if path == listing and field == ("id",):
+                    # A message without an ID could be any of the indexed ones.
+                    error = "outlook_message_invalid"
+                if error:
+                    with pytest.raises(ValueError, match=error):
+                        content(**{path: answer})
+                    assert not readers(**{path: answer})
+                    continue
+                rows = content(**{path: answer})
+                assert rows["AAkX"] == complete["AAkX"]
+                same = rows.get("AAkx") == complete["AAkx"]
+                assert readers(**{path: answer}) == ({"AAkx", "AAkX"} if same else {"AAkX"})
+                texts = [text, attached]
+                if path == listing:
+                    line = header.get(field[0], "")
+                    if field[0] in {"isDraft", "parentFolderId", "singleValueExtendedProperties"}:
+                        assert "AAkx" not in rows
+                        continue
+                    if field[-1] in {"changeKey", "webLink", "receivedDateTime", "contentType"}:
+                        texts = ["\0"]
+                    elif field in {("body",), ("body", "content")}:
+                        texts[0] = text.removesuffix("\n" + body)
+                    elif field[-1] == "name":
+                        name, address = line.split(": ")[1].split(" <")
+                        texts[0] = text.replace(f"{name} <{address}", address.replace(">", ""))
+                    elif line:
+                        texts[0] = text.replace(line, "")
+                    elif field[0] == "subject":
+                        texts[0] = text.replace("Přehled", "(No subject)")
+                elif path == item or incomplete(keys, null):
+                    texts = ["\0"]
+                elif keys != ("@odata.nextLink",):
+                    texts = [text]
+                assert [s["text"] for s in rows["AAkx"]["sections"]] == texts
+    message, sibling = full[listing]["value"]
+    normal, note = message["singleValueExtendedProperties"]
+    private = {**normal, "value": "2"}
+    hidden = {**message, "id": "hidden", "singleValueExtendedProperties": [private, note]}
+    for changes, error in (
+        ({"isDraft": "omit"}, "visibility"),
+        ({"parentFolderId": "omit"}, "visibility"),
+        ({"singleValueExtendedProperties": "omit"}, "visibility"),
+        ({"singleValueExtendedProperties": None}, "visibility"),
+        ({"body": "omit"}, "message"),
+        ({"body": "omit", "singleValueExtendedProperties": "omit"}, "visibility"),
+    ):
+        # A private message that lacks the same field proves nothing.
+        for items in ([message, sibling], [message, sibling, hidden]):
+            page = {"value": deepcopy(items)}
+            for item in page["value"]:
+                for key, value in changes.items():
+                    if value == "omit":
+                        del item[key]
+                    else:
+                        item[key][-1]["value"] = None
+            with subtests.test(missing_everywhere=changes, messages=len(items)):
+                assert not readers(**{listing: page})
+                # A token for Mail.ReadBasic must not empty the index.
+                with pytest.raises(ValueError, match=f"outlook_{error}_invalid"):
+                    content(**{listing: page})
+    # The private message still shows that the token can read texts.
+    rows = content(**{listing: {"value": [hidden, {**sibling, "body": None}]}})
+    assert list(rows) == ["AAkX"] and rows["AAkX"]["sections"] == [{"text": "Přehled"}]
+    unknown = {**private, "value": None}
+    hidden["singleValueExtendedProperties"] = [unknown, private, ol.CLASS]
+    assert list(content(**{listing: {"value": [hidden, sibling]}})) == ["AAkX"]
+    for key in ("isDraft", "parentFolderId"):
+        page = {"value": [{**hidden, key: None}]}
+        assert run("reconcile", **{listing: page})["root_ids"] == []
+    # A draft shows nothing about the properties of other messages.
+    bare = {k: v for k, v in message.items() if k != "singleValueExtendedProperties"}
+    with pytest.raises(ValueError, match="outlook_visibility_invalid"):
+        content(**{listing: {"value": [{**sibling, "isDraft": True}, bare]}})
+    for path, answer in ((folder, full[folder]), ("/v1.0/me", own)):
+        for keys, null, changed in variants(path, answer):
+            with subtests.test(path=path, field=keys, null=null):
+                assert not readers(**{path: changed})
+                if path == folder:
+                    # The whole folder could be another one or hidden.
+                    with pytest.raises(ValueError, match="outlook_folder_invalid"):
+                        content(**{path: changed})
+
+
 def test_onenote_optional_fields(onenote_graph, subtests, answers, monkeypatch):
     _, replies, calls, origin = onenote_graph
     monkeypatch.setenv("FYRR_TEST_READER", "reader")
@@ -731,7 +896,7 @@ def test_outlook_calendar_evidence(calendar_graph, subtests):
 
 @pytest.mark.parametrize(
     "provider",
-    ["onedrive", "onenote", "outlook-calendar", "sharepoint", "teams"],
+    ["onedrive", "onenote", "outlook", "outlook-calendar", "sharepoint", "teams"],
 )
 def test_simulated_answers(provider, monkeypatch, tmp_path, answers):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))

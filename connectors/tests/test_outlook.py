@@ -10,6 +10,7 @@ from documents import pdf, word
 from fake_http import JsonHandler, Serving
 from file_scans import scan
 from mail_parts import headers
+from test_onedrive import graph_object
 
 from fyrr_connectors import testkit
 from fyrr_connectors.config import ConfigError
@@ -19,15 +20,16 @@ MAILBOX = "12345678-1234-1234-1234-123456789abc"
 FOLDER = "AAMk+/A="
 PERSONAL = "0123456789abcdef"
 PRIVATE = "Boolean {00062008-0000-0000-C000-000000000046} Id 0x8506"
-CLASS = {"id": "String 0x001A", "value": "IPM.Note"}
+CLASS = graph_object("singleValueLegacyExtendedProperty", id="String 0x001A", value="IPM.Note")
 MESSAGE = {
+    "@odata.type": "#microsoft.graph.message",
     "id": "AAkX",
     "changeKey": "v1",
     "parentFolderId": FOLDER,
     "isDraft": False,
     "singleValueExtendedProperties": [CLASS],
     "subject": "Přehled",
-    "body": {"contentType": "text", "content": "a < b & 東京"},
+    "body": graph_object("itemBody", contentType="text", content="a < b & 東京"),
     "webLink": "https://outlook.office.com/owa/?ItemID=AAkX",
     "receivedDateTime": "2024-01-01T00:00:00Z",
     "lastModifiedDateTime": "2026-03-01T10:00:00Z",
@@ -70,13 +72,16 @@ def outlook(monkeypatch, mail):
             token = self.headers["Authorization"].removeprefix("Bearer ")
             mail["requests"].append(url.path)
             if url.path == "/v1.0/me":
-                return self.send_json(200, {"id": token, "accountEnabled": True})
+                user = graph_object("user", id=token, accountEnabled=True)
+                return self.send_json(200, mail.get("answers", {}).get((token, url.path), user))
             if (
                 token not in {"test-token", *(p["user_id"] for p in profiles)}
                 or self.headers.get("Prefer")
                 != 'IdType="ImmutableId", outlook.body-content-type="text"'
             ):
                 return self.send_json(400, {})
+            if (token, url.path) in mail.get("answers", {}):
+                return self.send_json(200, mail["answers"][token, url.path])
             if url.path == path and parse_qs(url.query) == {"$select": ["id,isHidden"]}:
                 if token == "test-token" and "passes" in mail:
                     mail.update(next(mail["passes"]))
@@ -163,7 +168,7 @@ def outlook(monkeypatch, mail):
         ):
             nonlocal last, path, folder
             path = f"/v1.0/users/{account}/mailFolders/AAMk%2B%2FA%3D"
-            folder = {"id": FOLDER, "isHidden": False, **(metadata or {})}
+            folder = graph_object("mailFolder", id=FOLDER, isHidden=False) | (metadata or {})
             mail["enabled"] = enabled
             mail["requests"].clear()
             last = {**MESSAGE, "id": "AAkx", "hasAttachments": bool(mail["files"]), **changes}
@@ -197,12 +202,14 @@ def test_folder_messages(outlook):
         "content",
         subject=None,
         singleValueExtendedProperties=[
-            {"id": "Integer 0x0036", "value": "0"},
-            {"id": "Boolean 0x10F4", "value": "False"},
+            {**CLASS, "id": "Integer 0x0036", "value": "0"},
+            {**CLASS, "id": "Boolean 0x10F4", "value": "False"},
             CLASS,
-            {"id": PRIVATE, "value": "false"},
+            {**CLASS, "id": PRIVATE, "value": "false"},
         ],
-        body={"contentType": "html", "content": "<p>Ré<b>sumé</b> 🦊</p><p>&amp; 東京</p>"},
+        body=graph_object(
+            "itemBody", contentType="html", content="<p>Ré<b>sumé</b> 🦊</p><p>&amp; 東京</p>"
+        ),
     )
     first, second = scan.documents[0]["body"]["changes"]
     roots = [f"outlook:{MAILBOX}:AAkX", f"outlook:{MAILBOX}:AAkx"]
@@ -218,7 +225,8 @@ def test_folder_messages(outlook):
     assert first["sections"][0]["text"] == "Přehled\n\na < b & 東京"
     assert second["sections"][0]["text"] == "(No subject)\n\nRésumé 🦊\n& 東京"
     for _, fields, body, expected in headers():
-        result = outlook("content", body={"contentType": "text", "content": body}, **fields)
+        body = graph_object("itemBody", contentType="text", content=body)
+        result = outlook("content", body=body, **fields)
         _, row = result.documents[0]["body"]["changes"]
         assert row["sections"] == [{"text": "Přehled" + ("\n\n" + expected if expected else "")}]
         assert row["metadata"]["updated_at"] == MESSAGE["receivedDateTime"]
@@ -423,7 +431,7 @@ def test_visibility(outlook):
         scan = outlook("reconcile", singleValueExtendedProperties=[{**CLASS, "id": key}])
         assert len(scan.documents[-1]["body"]["root_ids"]) == 2
     for key, value in (("Integer 0x36", "2"), ("Boolean 0x10f4", "true"), (PRIVATE, "True")):
-        props = [CLASS, {"id": key, "value": value}]
+        props = [CLASS, {**CLASS, "id": key, "value": value}]
         scan = outlook("reconcile", singleValueExtendedProperties=props)
         assert scan.documents[-1]["body"]["root_ids"] == [f"outlook:{MAILBOX}:AAkX"]
 
@@ -439,19 +447,23 @@ def test_visibility(outlook):
         ({"singleValueExtendedProperties": None}, "visibility_invalid"),
         ({"singleValueExtendedProperties": []}, "visibility_invalid"),
         (
-            {"singleValueExtendedProperties": [{"id": "Integer 0x0036", "value": "0"}]},
+            {"singleValueExtendedProperties": [{**CLASS, "id": "Integer 0x0036", "value": "0"}]},
             "visibility_invalid",
         ),
-        ({"singleValueExtendedProperties": [{"id": PRIVATE, "value": "0"}]}, "visibility_invalid"),
-        ({"singleValueExtendedProperties": [{**CLASS, "value": None}]}, "visibility_invalid"),
+        (
+            {"singleValueExtendedProperties": [{**CLASS, "id": PRIVATE, "value": "0"}]},
+            "visibility_invalid",
+        ),
+        ({"singleValueExtendedProperties": [{**CLASS, "value": 1}]}, "visibility_invalid"),
         ({"singleValueExtendedProperties": [{**CLASS, "value": " "}]}, "visibility_invalid"),
+        ({"singleValueExtendedProperties": [CLASS, {"error": {}}]}, "visibility_invalid"),
         (
             {"singleValueExtendedProperties": [{**CLASS, "id": "String 0x001B"}]},
             "visibility_invalid",
         ),
         ({"id": "bad:id"}, "message_invalid"),
         ({"changeKey": ""}, "message_invalid"),
-        ({"body": {"contentType": "unknown", "content": ""}}, "message_invalid"),
+        ({"body": graph_object("itemBody", contentType="unknown", content="")}, "message_invalid"),
         ({"receivedDateTime": "2026-03-01"}, "timestamp_invalid"),
         ({"receivedDateTime": "2026-03-01T10:00:00+00:60"}, "timestamp_invalid"),
     ],
