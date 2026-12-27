@@ -109,8 +109,8 @@ def pages(
         items = entries(data.get("value"), ValueError("graph_response_invalid"))
         count += len(items)
         # Teams can report the size of one page or the whole collection.
-        if path.startswith("/v1.0/teams/") and "@odata.count" in data:
-            reported = data["@odata.count"]
+        reported = data.get("@odata.count")
+        if path.startswith("/v1.0/teams/") and reported is not None:
             if type(reported) is not int or reported < len(items):
                 raise ValueError("graph_response_invalid")
             expected = max(expected, reported)
