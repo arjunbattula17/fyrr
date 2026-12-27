@@ -4,13 +4,14 @@ import json
 from base64 import urlsafe_b64encode
 from dataclasses import asdict
 from itertools import product, repeat
+from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, WorldAdapter
 from mail_parts import bodies, check_repair, wire_headers
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.gmail.config import Scope
 
@@ -86,12 +87,16 @@ def _label():
             expected = {}
             if path == "messages":
                 expected = {"labelIds": [LABEL], "includeSpamTrash": ["false"], "q": ["-in:drafts"]}
+                if "maxResults" in query:  # diff-vs-main also runs the previous connector.
+                    expected["maxResults"] = ["500"]
                 if "pageToken" in query:
                     expected["pageToken"] = [TOKEN]
                     path = TOKEN
             elif path.startswith("messages/"):
                 expected = {"format": ["full"]}
             view = views.get(self.headers.get("Authorization"), {})
+            if path == "messages/gone":
+                return self.send_json(404, {})
             if path not in view or query != expected:
                 return self.send_json(400, {})
             self.send_json(*(next(view.get("refusals", iter(())), None) or (200, view[path])))
@@ -286,6 +291,202 @@ def test_explicit_scope():
             Scope.parse({"account": account, "label_id": label})
 
 
+@pytest.mark.parametrize(("size", "width"), [(9899, 100), (9900, 100), (10001, 37), (10500, 500)])
+def test_large_label(monkeypatch, size, width):
+    monkeypatch.setenv("FYRR_GMAIL_TOKEN", "test-token")
+    source = {
+        "source_id": "mail",
+        "provider": "gmail",
+        "permissions": "fixed",
+        "readers": ["grp:ops"],
+        "settings": {"access_token": {"env": "FYRR_GMAIL_TOKEN"}},
+        "scope": {"account": ACCOUNT, "label_id": LABEL},
+        "limits": asdict(testkit.DEFAULT_LIMITS),
+    }
+    synchronized = size == 10500
+    label = [str(i) for i in range(60 if synchronized else size)]
+    revoked = False
+    invalid = {"bad"}
+    quarantined: set[str] = set()
+    if synchronized:
+        monkeypatch.setenv("FYRR_GMAIL_READER", "reader")
+        source.update(permissions="sync", readers=[])
+        source["settings"]["profiles"] = [
+            {"user_id": "alice", "access_token": {"env": "FYRR_GMAIL_READER"}}
+        ]
+    known: dict[str, str] = {}
+    calls: list[str] = []
+    sizes: list[int] = []
+    original = _http.session
+    cursor = None
+    interrupted = size == 10001
+    expired = retry = interrupted
+    remove_between_pages = False
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    def answer(request):
+        nonlocal expired, retry, remove_between_pages
+        url = urlsplit(request.url)
+        path = url.path.removeprefix("/gmail/v1/users/me/")
+        calls.append(path)
+        status = 200
+        body: dict
+        if revoked and request.headers["Authorization"] == "Bearer reader":
+            status, body = 403, {}
+        elif path == "profile":
+            body = {"emailAddress": ACCOUNT}
+        elif path == f"labels/{LABEL}":
+            body = {"id": LABEL, "messagesTotal": len(label)}
+        elif path == "messages":
+            query = parse_qs(url.query)
+            assert query["labelIds"] == [LABEL] and query["q"] == ["-in:drafts"]
+            assert query["includeSpamTrash"] == ["false"]
+            start = int(query.get("pageToken", ["0"])[0])
+            if start and remove_between_pages:
+                remove_between_pages = False
+                label.pop(0)
+            body = {"messages": [{"id": i} for i in label[start : start + width]]}
+            if start + width < len(label):
+                body["nextPageToken"] = str(start + width)
+            if start >= 300 and expired:
+                expired = False
+                status, body = 400, {}
+        else:
+            assert path.startswith("messages/")
+            identity = path.split("/")[1]
+            body = {**MESSAGE, "id": identity, "payload": _part("text/plain", "Příloha 東京")}
+            if identity in invalid:
+                body["payload"]["body"] = {"size": 1, "data": "_w"}
+            if retry:
+                retry = False
+                status, body = 503, {}
+        data = json.dumps(body).encode()
+        sizes.append(len(data))
+        return status, data, {}
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+
+    def scan():
+        pages = iter([list(known.items())])
+        return runtime.open_connector(
+            source, revision_view=(lambda roots: known, lambda: next(pages, []))
+        )
+
+    def load():
+        nonlocal cursor
+        start = len(calls)
+        for batch in scan().content(cursor):
+            for row in batch.changes.to_pylist():
+                if row["op"] == "delete":
+                    del known[row["root_id"]]
+                elif row["sections"][0]["text"] == "\0":
+                    quarantined.add(row["root_id"])
+                else:
+                    assert row["readers"] == source["readers"]
+                    known[row["root_id"]] = row["source_revision"]
+            cursor = batch.cursor
+        assert len(calls) - start <= 10000
+
+    def roots():
+        return {f"gmail:{ACCOUNT}:{i}" for i in label}
+
+    if synchronized:
+        load()
+        assert len(known) == 60
+        grants = next(scan().permissions(None)).documents
+        assert {g.root_id for g in grants} == known.keys()
+        assert all(g.readers == ("usr:profile:mail:alice",) for g in grants)
+        label[:0] = [str(i) for i in range(60, size)]
+        load()
+        revoked = True
+        calls.clear()
+        grants = [g for batch in scan().permissions(None) for g in batch.documents]
+        assert len(known) == 10000 - 2 - 21
+        assert {g.root_id for g in grants} == known.keys()
+        assert all(not g.readers for g in grants)
+        assert len(calls) == 2 * (10000 + 1)
+        calls.clear()
+        assert not next(scan().members(None)).users
+        assert len(calls) == 2 * (10000 + 1)
+        return
+
+    started = monotonic()
+    if interrupted:
+        with pytest.raises(ValueError, match="http_failure"):
+            load()
+        assert 0 < len(known) < size
+        label.reverse()
+    load()
+    if len(known) < size:
+        load()
+    assert known.keys() == roots()
+    print("first", size, len(calls), sum(sizes), monotonic() - started)
+    assert sum(c.startswith("messages/") for c in calls) == size + interrupted
+    for new in (False, True):
+        calls.clear()
+        sizes.clear()
+        if new:
+            label.insert(0, "incoming")
+        started = monotonic()
+        load()
+        print("update" if new else "repeat", size, len(calls), sum(sizes), monotonic() - started)
+        assert known.keys() == roots()
+        assert len(calls) == 2 + (len(label) + width - 1) // width + new
+
+    if not interrupted:
+        # A quarantine leaves a new message unindexed and an indexed
+        # message at its prior revision. Neither should restart the refresh.
+        if size == 9899:
+            label.insert(0, "bad")
+            invalid.add("0")
+            prior = known[f"gmail:{ACCOUNT}:0"]
+        settled = cursor
+        source["full"] = True
+        load()
+        assert cursor != settled
+        if size == 9899:
+            assert quarantined == {f"gmail:{ACCOUNT}:{i}" for i in invalid}
+        source["full"] = False
+        if size == 9900:
+            label.insert(0, "newest")
+        calls.clear()
+        load()
+        assert known.keys() == roots() - {f"gmail:{ACCOUNT}:bad"}
+        assert cursor == settled
+        assert "messages/0" not in calls and f"messages/{size - 1}" in calls
+        assert ("messages/bad" if size == 9899 else "messages/newest") in calls
+        if size == 9899:
+            assert known[f"gmail:{ACCOUNT}:0"] == prior
+            label.remove("bad")
+
+    if interrupted:
+        expired = True
+        with pytest.raises(ValueError, match="http_failure"):
+            next(scan().listing(None))
+        listing = list(scan().listing(None))
+        assert listing[-1].complete
+        assert {root for batch in listing for root in batch.root_ids} == roots()
+
+    label.pop()
+    expired = True
+    with pytest.raises(ValueError, match="http_failure"):
+        load()
+    assert len(known) == len(label) + 1
+    # Removing a message from page one shifts the first ID of page two
+    # backwards. The second walk must save it, even with a real delete due.
+    remove_between_pages = True
+    listed = roots()
+    load()
+    assert known.keys() == listed
+    load()
+    assert known.keys() == roots()
+
+
 def test_reader_revisions(gmail, monkeypatch):
     _, primary, settings, scope, views = gmail
     profiles = settings["profiles"] = []
@@ -383,6 +584,37 @@ def test_reader_revisions(gmail, monkeypatch):
             list(scan(known).content(None))
     # Waiting for a quota would hold up the revocations of the other readers.
     assert not waits
+    # A reset requires a fresh read of both indexed messages. The budget
+    # fits only one body per run, even though neither produces an upsert.
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 5)
+        views["Bearer test-token"] = {**primary, TOKEN: {"messages": [{"id": "ca12"}]}}
+        [partial] = scan(known).content("expired")
+        [finished] = scan(known).content(partial.cursor)
+        assert partial.changes.num_rows == finished.changes.num_rows == 0
+        assert not list(scan(known).content(finished.cursor))
+        views["Bearer test-token"] = {**states["changed"], TOKEN: {"messages": [{"id": "ca12"}]}}
+        [repaired] = scan({**known, first: "older"}).content(partial.cursor)
+        assert repaired.changes.to_pylist()[0]["source_revision"] == revisions["changed"][first]
+
+    # A message disappears between listing and download. A failed backfill
+    # cannot delay a reader losing access to an already published message.
+    pending = {TOKEN: {"messages": [{"id": "ca12"}, {"id": "gone"}]}}
+    views["Bearer test-token"] = {**primary, **pending}
+    with pytest.raises(ValueError, match="http_failure"):
+        list(scan(known).content(None))
+    for alice, bob in (("original", "original"), ("foreign", "changed"), ("changed", "foreign")):
+        views["Bearer alice"] = {**states[alice], **pending}
+        views["Bearer bob"] = {**states[bob], **pending}
+        grants = next(scan(known).permissions(None)).documents
+        assert {g.root_id: g.readers for g in grants} == {
+            root: tuple(
+                f"usr:profile:mail:{user}"
+                for user, state in (("alice", alice), ("bob", bob))
+                if state == "original" or (state == "changed" and root == second)
+            )
+            for root in known
+        }
     views["Bearer test-token"] = {**primary, "messages": {"resultSizeEstimate": 0}}
     assert all(not g.readers for g in next(scan(known).permissions(None)).documents)
     deleted = next(scan(known).content(None)).changes.to_pylist()
