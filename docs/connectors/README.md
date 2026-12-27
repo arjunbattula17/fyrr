@@ -350,6 +350,34 @@ large one it takes long and uses up requests.
 No output means that the read worked. The script knows neither where the last sync stopped
 nor what is indexed, so it cannot show a failure that depends on them.
 
+## HTML files (needs v0.3.0)
+
+To find a passage in an HTML file, look for the heading in the result. Each heading
+(`h1` through `h6`) starts a section. Long sections repeat the heading on each record.
+A short excerpt can start past it. Ask for `output: "content"` or
+[fetch the document](../mcp-tools.md#fetch) to see it.
+
+[Local files](local-files.md#html-files-needs-v030), Azure Blob Storage, Box, Dropbox,
+Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint and SMB read UTF-8 `.html`
+and `.htm` files without the `documents` extra. They leave out tags, comments, `<title>`,
+scripts, styles, `noscript`, hidden elements, navigation and footers. They do not load
+linked resources.
+
+- A file with no text left counts as **without text**. A commit removes its old text.
+- An invalid UTF-8 file, an unclosed script or a file over the size limit goes into
+  [quarantine](../architecture.md#terms). Both the file and its text, including repeated
+  headings, must fit `writer.document_max_bytes`. A file can have at most 10,000
+  sections including continuation records. Files over that limit go into quarantine.
+- A refusal or failed read keeps the last good version in the index. With
+  `permissions = "sync"`, the next [permissions run and commit](access.md#what-readers-see-when-something-changes)
+  block access until the connector can confirm the file again. If a remote source
+  has no readable files, the sync fails with `no_readable_items` and deletes nothing.
+
+The remote connectors download matching HTML files in scope on the first content sync
+after the upgrade. These files count toward the source limit of 100,000 documents.
+Each new record can cost an embedding. The configured readers still apply. With
+`permissions = "sync"`, sync permissions and commit after publishing the content.
+
 ## Subtitles (needs v0.3.0)
 
 Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint
@@ -369,10 +397,10 @@ move it out of the folder.
 
 ## PDF and Office files
 
-These connectors read `.txt`, `.md` and subtitle files, and PDF, DOCX, XLSX and PPTX files when
-you ask for them: Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud,
-OneDrive, S3, SharePoint and SMB. [Local files](local-files.md) and
-[Google Drive](google-drive.md) can do it too, with settings of their own.
+Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3,
+SharePoint and SMB can also read PDF, DOCX, XLSX and PPTX files when you turn them on.
+[Local files](local-files.md) and [Google Drive](google-drive.md) have their own
+settings for PDF and Office files.
 
 1. Install the extra `documents` next to the one of the connector:
 
