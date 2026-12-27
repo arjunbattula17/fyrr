@@ -32,6 +32,12 @@ def _listed(api, path: str) -> Iterator[dict]:
         nonlocal count
         count += 1
         data = api.get(target, params=params)
+        if (
+            isinstance(data, dict)
+            and "error" not in data
+            and ("value" not in data or data.get("@odata.nextLink", "") is None)
+        ):
+            raise ItemError
         if count == _MAX_FILES and isinstance(data, dict):
             data.pop("@odata.nextLink", None)
         return data

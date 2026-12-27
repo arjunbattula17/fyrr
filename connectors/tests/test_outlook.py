@@ -10,6 +10,7 @@ from documents import pdf, word
 from fake_http import JsonHandler, Serving
 from file_scans import scan
 from mail_parts import headers
+from test_onedrive import graph_object
 
 from fyrr_connectors import testkit
 from fyrr_connectors.config import ConfigError
@@ -19,15 +20,16 @@ MAILBOX = "12345678-1234-1234-1234-123456789abc"
 FOLDER = "AAMk+/A="
 PERSONAL = "0123456789abcdef"
 PRIVATE = "Boolean {00062008-0000-0000-C000-000000000046} Id 0x8506"
-CLASS = {"id": "String 0x001A", "value": "IPM.Note"}
+CLASS = graph_object("singleValueLegacyExtendedProperty", id="String 0x001A", value="IPM.Note")
 MESSAGE = {
+    "@odata.type": "#microsoft.graph.message",
     "id": "AAkX",
     "changeKey": "v1",
     "parentFolderId": FOLDER,
     "isDraft": False,
     "singleValueExtendedProperties": [CLASS],
     "subject": "Přehled",
-    "body": {"contentType": "text", "content": "a < b & 東京"},
+    "body": graph_object("itemBody", contentType="text", content="a < b & 東京"),
     "webLink": "https://outlook.office.com/owa/?ItemID=AAkX",
     "receivedDateTime": "2024-01-01T00:00:00Z",
     "lastModifiedDateTime": "2026-03-01T10:00:00Z",
@@ -70,13 +72,16 @@ def outlook(monkeypatch, mail):
             token = self.headers["Authorization"].removeprefix("Bearer ")
             mail["requests"].append(url.path)
             if url.path == "/v1.0/me":
-                return self.send_json(200, {"id": token, "accountEnabled": True})
+                user = graph_object("user", id=token, accountEnabled=True)
+                return self.send_json(200, mail.get("answers", {}).get((token, url.path), user))
             if (
                 token not in {"test-token", *(p["user_id"] for p in profiles)}
                 or self.headers.get("Prefer")
                 != 'IdType="ImmutableId", outlook.body-content-type="text"'
             ):
                 return self.send_json(400, {})
+            if (token, url.path) in mail.get("answers", {}):
+                return self.send_json(200, mail["answers"][token, url.path])
             if url.path == path and parse_qs(url.query) == {"$select": ["id,isHidden"]}:
                 if token == "test-token" and "passes" in mail:
                     mail.update(next(mail["passes"]))
@@ -443,8 +448,9 @@ def test_visibility(outlook):
             "visibility_invalid",
         ),
         ({"singleValueExtendedProperties": [{"id": PRIVATE, "value": "0"}]}, "visibility_invalid"),
-        ({"singleValueExtendedProperties": [{**CLASS, "value": None}]}, "visibility_invalid"),
+        ({"singleValueExtendedProperties": [{**CLASS, "value": 1}]}, "visibility_invalid"),
         ({"singleValueExtendedProperties": [{**CLASS, "value": " "}]}, "visibility_invalid"),
+        ({"singleValueExtendedProperties": [CLASS, {"error": {}}]}, "visibility_invalid"),
         (
             {"singleValueExtendedProperties": [{**CLASS, "id": "String 0x001B"}]},
             "visibility_invalid",
