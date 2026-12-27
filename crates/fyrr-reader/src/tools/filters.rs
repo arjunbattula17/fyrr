@@ -930,6 +930,7 @@ impl PreparedReader {
             telemetry,
             None,
             args.members.fields.as_ref(),
+            &[],
         )
         .await
     }
