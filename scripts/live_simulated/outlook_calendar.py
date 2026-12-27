@@ -25,18 +25,19 @@ def fixture(work, marker):
     view = f"/v1.0/users/{IDS[INDEXER]}/calendars/{CALENDAR}/calendarView"
     # The answer has only the selected properties, so the event needs no others.
     event = {
+        "@odata.type": "#microsoft.graph.event",
         "id": EVENT,
         "changeKey": "IiLKjG2I7E+Xv0+ys6MD0wAGQWZyDw==",
         "type": "singleInstance",
         "isCancelled": False,
         "isDraft": False,
         "isAllDay": False,
-        "location": {"displayName": "Conference room"},
+        "location": typed("location", displayName="Conference room"),
         "sensitivity": "normal",
         "subject": "Quarterly planning",
-        "start": {"dateTime": "2026-03-10T09:00:00.0000000", "timeZone": "UTC"},
-        "end": {"dateTime": "2026-03-10T10:00:00.0000000", "timeZone": "UTC"},
-        "body": {"contentType": "text", "content": f"Agenda {marker}\r\n"},
+        "start": typed("dateTimeTimeZone", dateTime="2026-03-10T09:00:00.0000000", timeZone="UTC"),
+        "end": typed("dateTimeTimeZone", dateTime="2026-03-10T10:00:00.0000000", timeZone="UTC"),
+        "body": typed("itemBody", contentType="text", content=f"Agenda {marker}\r\n"),
         "webLink": "https://outlook.office365.com/owa/?itemid="
         + quote(EVENT, safe="")
         + "&exvsurl=1&path=/calendar/item",
@@ -50,7 +51,7 @@ def fixture(work, marker):
             # accountEnabled is returned only on $select.
             if query != {"$select": "id,accountEnabled"}:
                 return error(400, "Request_BadRequest")
-            return 200, {"id": IDS[request.user], "accountEnabled": True}
+            return 200, typed("user", id=IDS[request.user], accountEnabled=True)
         if not request.allowed:
             return error(403, "ErrorAccessDenied")
         if path != view:
@@ -67,10 +68,11 @@ def fixture(work, marker):
             event["start"]["dateTime"] < query["endDateTime"]
             and event["end"]["dateTime"] > query["startDateTime"]
         )
-        item = {"@odata.etag": f'W/"{event["changeKey"]}"'} | {key: event[key] for key in fields}
+        item = {key: event[key] for key in ("@odata.type", *fields)}
         return 200, {"value": [item] if found else []}
 
-    with provider(answer) as service:
+    unauthorized = error(401, "InvalidAuthenticationToken")[1]
+    with provider(answer, unauthorized=unauthorized) as service:
         settings = {
             "api_endpoint": service.endpoint,
             "access_token": {"env": INDEXER},
@@ -84,6 +86,10 @@ def fixture(work, marker):
         }
         reader = f"usr:graph:{urlsplit(service.endpoint).netloc}:{IDS[ALICE]}"
         yield settings, scope, service.env, reader, service.revoke, service.restore
+
+
+def typed(kind, **fields):
+    return {"@odata.type": f"#microsoft.graph.{kind}", **fields}
 
 
 def error(status, code):

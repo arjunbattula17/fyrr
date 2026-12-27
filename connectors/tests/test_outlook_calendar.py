@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from test_onedrive import graph_object
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -24,6 +25,7 @@ SCOPE = {
 }
 PATH = f"/v1.0/users/{OWNER}/calendars/AAMk%2B%2FA%3D/calendarView"
 EVENT = {
+    "@odata.type": "#microsoft.graph.event",
     "id": "E1",
     "changeKey": "v1",
     "type": "occurrence",
@@ -32,9 +34,11 @@ EVENT = {
     "isAllDay": False,
     "sensitivity": "normal",
     "subject": "Přehled",
-    "body": {"contentType": "text", "content": "a < b & 東京"},
-    "start": {"dateTime": "2026-02-28T23:45:00.0000000", "timeZone": "UTC"},
-    "end": {"dateTime": "2026-03-01T00:15:00.0000000", "timeZone": "UTC"},
+    "body": graph_object("itemBody", contentType="text", content="a < b & 東京"),
+    "start": graph_object(
+        "dateTimeTimeZone", dateTime="2026-02-28T23:45:00.0000000", timeZone="UTC"
+    ),
+    "end": graph_object("dateTimeTimeZone", dateTime="2026-03-01T00:15:00.0000000", timeZone="UTC"),
     "webLink": "https://outlook.live.com/calendar/item/E1",
 }
 
@@ -55,7 +59,8 @@ def graph(monkeypatch):
             if token != f"Bearer {who}" or who not in ("primary", *USERS):
                 return self.send_json(401, {})
             if url.path == "/v1.0/me" and who in USERS:
-                return self.send_json(200, {"id": USERS[who], "accountEnabled": True})
+                me = views.get("me", graph_object("user", id=USERS[who], accountEnabled=True))
+                return self.send_json(200, me)
             if (
                 url.path != PATH
                 or self.headers.get("Prefer")
@@ -79,6 +84,8 @@ def graph(monkeypatch):
             link = server.endpoint + PATH + "?$skiptoken=x%2By"
             view = views.get(who)
             page = items
+            if isinstance(view, dict):
+                return self.send_json(200, view)
             if view == "limited":
                 page = [EVENT | {"body": {"contentType": "text", "content": ""}}]
             elif view == "private":
@@ -102,8 +109,8 @@ def graph(monkeypatch):
         yield run, items, last, settings, views
 
 
-def _midnight(day):
-    return {"dateTime": f"{day}T00:00:00.0000000", "timeZone": "UTC"}
+def midnight(day):
+    return graph_object("dateTimeTimeZone", dateTime=f"{day}T00:00:00.0000000", timeZone="UTC")
 
 
 def test_calendar_view(graph):
@@ -115,8 +122,8 @@ def test_calendar_view(graph):
         {"isCancelled": True},
         {"isDraft": True},
         # All-day events next to the window, as a calendar west or east of UTC lists them.
-        {"start": _midnight("2026-02-28"), "end": _midnight("2026-03-01")},
-        {"start": _midnight("2026-04-01"), "end": _midnight("2026-04-02")},
+        {"start": midnight("2026-02-28"), "end": midnight("2026-03-01")},
+        {"start": midnight("2026-04-01"), "end": midnight("2026-04-02")},
     ):
         items.append(EVENT | change | {"id": str(len(items))})
     last.append(
@@ -127,8 +134,8 @@ def test_calendar_view(graph):
             "subject": None,
             "location": {"displayName": " Zlín 東京 "},
             "isAllDay": True,
-            "start": _midnight("2026-03-02"),
-            "end": _midnight("2026-03-03"),
+            "start": midnight("2026-03-02"),
+            "end": midnight("2026-03-03"),
             "body": {"contentType": "html", "content": "<p>Ré<b>sumé</b> 🦊 &amp; 東京</p>"},
         }
     )
@@ -165,14 +172,14 @@ def test_calendar_view(graph):
     [
         ({"id": "E1", "sensitivity": "private"}, "listing"),
         ({"error": {}}, "visibility"),
-        ({"changeKey": None}, "event"),
+        ({"changeKey": 1}, "event"),
         ({"isDraft": 0}, "visibility"),
-        ({"sensitivity": None}, "visibility"),
+        ({"sensitivity": "secret"}, "visibility"),
         ({"type": "seriesMaster"}, "visibility"),
         ({"end": {"dateTime": "2026-03-01T00:15:00", "timeZone": "PST"}}, "time"),
         ({"start": EVENT["end"], "end": EVENT["start"]}, "range"),
         ({"start": {"dateTime": "2026-03-01T00:00:00Z", "timeZone": "UTC"}}, "time"),
-        ({"body": None}, "event"),
+        ({"body": "Agenda"}, "event"),
         ({"isAllDay": "false"}, "event"),
         ({"location": {"displayName": 42}}, "event"),
         ({"webLink": "http://example.org"}, "link"),

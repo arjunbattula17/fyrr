@@ -1,14 +1,16 @@
-"""OneDrive and SharePoint Graph v1.0 responses, including both loopback servers."""
+"""Graph v1.0 responses of the Microsoft connectors, including the loopback servers."""
 
 import json
 import re
 from copy import deepcopy
+from importlib import import_module
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 import requests
 import test_onedrive as od
+import test_outlook_calendar as oc
 import test_sharepoint as sp
 from fake_http import JsonHandler
 from file_scans import scan
@@ -16,6 +18,7 @@ from jsonschema import Draft7Validator
 
 from fyrr_connectors import testkit
 
+calendar_graph = oc.graph
 onedrive_graph = od.graph
 sharepoint_graph = sp.graph
 
@@ -297,12 +300,104 @@ def test_delegated_evidence(sharepoint_graph, subtests):
                         assert doc.readers  # Quarantining a page leaves the library readable.
 
 
-@pytest.mark.parametrize("provider", ["onedrive", "sharepoint"])
+def calendar_page(settings):
+    event = {
+        **oc.EVENT,
+        "isAllDay": True,
+        "start": oc.midnight("2026-03-02"),
+        "end": oc.midnight("2026-03-03"),
+        "location": od.graph_object("location", displayName="Zlín 東京"),
+    }
+    link = settings["api_endpoint"] + oc.PATH + "?$skiptoken=x%2By"
+    return {"value": [event, deepcopy({**oc.EVENT, "id": "E2"})], "@odata.nextLink": link}
+
+
+def test_outlook_calendar_optional_fields(calendar_graph, subtests, answers):
+    run, _, _, settings, views = calendar_graph
+    page = calendar_page(settings)
+    body = "\n\na < b & 東京"
+    full = "Přehled\n\n2026-03-02T00:00:00Z to 2026-03-03T00:00:00Z\nAll day\nZlín 東京" + body
+    texts = {
+        "@odata.nextLink": full,
+        "type": full,
+        "contentType": full,
+        "subject": full.replace("Přehled", "(No subject)"),
+        "isAllDay": full.replace("\nAll day", ""),
+        "location": full.replace("\nZlín 東京", ""),
+        "displayName": full.replace("\nZlín 東京", ""),
+        "body": full.removesuffix(body),
+        "content": full.removesuffix(body),
+    }
+    for keys, null, answer in variants(oc.PATH, page):
+        with subtests.test(field=keys, null=null):
+            views["primary"] = answer
+            error = incomplete(keys, null)
+            if keys[-1] == "id":
+                # An event without an ID could be any of the indexed ones.
+                error = "outlook_calendar_visibility_invalid"
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    run("content")
+                continue
+            *event, sibling = run("content")["changes"]
+            assert sibling["root_id"].endswith(":E2") and sibling["sections"][0]["text"] != "\0"
+            if keys[-1] in {"isCancelled", "isDraft", "sensitivity"}:
+                assert not event
+            else:
+                assert event[0]["sections"] == [{"text": texts.get(keys[-1], "\0")}]
+    # A private event must go even if no other event can be read.
+    event, sibling = page["value"]
+    outside = {"id": "E3", "start": oc.midnight("2026-04-01"), "end": oc.midnight("2026-04-02")}
+    views["primary"] = {
+        "value": [
+            {**event, "sensitivity": "private"},
+            {**sibling, "webLink": None},
+            {**event, **outside, "webLink": None},
+        ]
+    }
+    known = {f"outlook-calendar:{oc.OWNER}:AAMk+/A=:{key}": "old" for key in ("E1", "E2", "E3")}
+    batches = scan("outlook-calendar", settings, oc.SCOPE, known).content(None)
+    changes = [row for batch in batches for row in batch.changes.to_pylist()]
+    assert {row["root_id"][-2:]: row["op"] for row in changes} == {
+        "E1": "delete",
+        "E2": "upsert",
+        "E3": "delete",
+    }
+
+
+@pytest.mark.usefixtures("answers")
+def test_outlook_calendar_evidence(calendar_graph, subtests):
+    _, _, _, settings, views = calendar_graph
+    settings["profiles"] = [
+        {"user_id": oc.USERS["alice"], "access_token": {"env": "FYRR_TEST_ALICE"}}
+    ]
+    page = calendar_page(settings)
+    known = {}
+
+    def source():
+        return scan("outlook-calendar", settings, oc.SCOPE, known, readers=())
+
+    views.update(primary=page, alice=page)
+    for row in next(source().content(None)).changes.to_pylist():
+        known[row["root_id"]] = row["source_revision"]
+    assert all(doc.readers for doc in next(source().permissions(None)).documents)
+    me = od.graph_object("user", id=oc.USERS["alice"], accountEnabled=True)
+    for path, body in (("/v1.0/me", me), (oc.PATH, page)):
+        for keys, null, answer in variants(path, body):
+            with subtests.test(path=path, field=keys, null=null):
+                views["me" if path == "/v1.0/me" else "alice"] = answer
+                event, sibling = next(source().permissions(None)).documents
+                failed = path == "/v1.0/me" or keys[-1] == "id" or incomplete(keys, null)
+                assert bool(sibling.readers) != bool(failed)
+                same = keys[-1] in {"@odata.nextLink", "type", "contentType"}
+                assert bool(event.readers) == (same and not failed)
+        views.update(me=me, alice=page)
+
+
+@pytest.mark.parametrize("provider", ["onedrive", "outlook-calendar", "sharepoint"])
 def test_simulated_answers(provider, monkeypatch, tmp_path, answers):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))
-    from live_simulated import onedrive, sharepoint
-
-    module = onedrive if provider == "onedrive" else sharepoint
+    module = import_module("live_simulated." + provider.replace("-", "_"))
     with module.fixture(tmp_path, "東京") as (settings, scope, env, reader, revoke, restore):
         for key, value in env.items():
             monkeypatch.setenv(key, value)

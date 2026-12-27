@@ -2,7 +2,7 @@
   "source": "https://raw.githubusercontent.com/microsoftgraph/msgraph-metadata/b6cd925918d9cdb2a6b05399c0b332aa42315681/openapi/v1.0/openapi.yaml",
   "fetched": "2026-12-26",
   "license": "MIT (see LICENSE)",
-  "projection": "Graph v1.0 GET responses for OneDrive and SharePoint. Flattened allOf, shortened microsoft.graph names, retained selected fields and required annotations. Nullable anyOf references use nullable on the reference. Web parts include the textWebPart fields. Graph spells the sitePage cast graph.sitePage in paths.",
+  "projection": "Graph v1.0 GET responses for the Microsoft connectors. Flattened allOf, shortened microsoft.graph names, retained selected fields and required annotations. Nullable anyOf references use nullable on the reference. Web parts include the textWebPart fields. Graph spells the sitePage cast graph.sitePage in paths.",
   "responses": {
     "/me": "user",
     "/drives/{drive-id}/root": "driveItem",
@@ -12,7 +12,8 @@
     "/sites/{site-id}": "site",
     "/sites/{site-id}/drives": "driveCollectionResponse",
     "/sites/{site-id}/pages/graph.sitePage": "sitePageCollectionResponse",
-    "/sites/{site-id}/pages/{baseSitePage-id}/graph.sitePage": "sitePage"
+    "/sites/{site-id}/pages/{baseSitePage-id}/graph.sitePage": "sitePage",
+    "/users/{user-id}/calendars/{calendar-id}/calendarView": "eventCollectionResponse"
   },
   "components": {
     "schemas": {
@@ -180,6 +181,59 @@
         "properties": {
           "@odata.type": {"type": "string"},
           "innerHtml": {"type": "string", "nullable": true}
+        }
+      },
+      "eventCollectionResponse": {
+        "type": "object",
+        "properties": {
+          "value": {"type": "array", "items": {"$ref": "#/components/schemas/event"}},
+          "@odata.nextLink": {"type": "string", "nullable": true}
+        }
+      },
+      "event": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string"},
+          "changeKey": {"type": "string", "nullable": true},
+          "type": {"type": "string", "enum": ["singleInstance", "occurrence", "exception", "seriesMaster"], "nullable": true},
+          "isCancelled": {"type": "boolean", "nullable": true},
+          "isDraft": {"type": "boolean", "nullable": true},
+          "sensitivity": {"type": "string", "enum": ["normal", "personal", "private", "confidential"], "nullable": true},
+          "subject": {"type": "string", "nullable": true},
+          "isAllDay": {"type": "boolean", "nullable": true},
+          "start": {"$ref": "#/components/schemas/dateTimeTimeZone", "nullable": true},
+          "end": {"$ref": "#/components/schemas/dateTimeTimeZone", "nullable": true},
+          "body": {"$ref": "#/components/schemas/itemBody", "nullable": true},
+          "location": {"$ref": "#/components/schemas/location", "nullable": true},
+          "webLink": {"type": "string", "nullable": true}
+        }
+      },
+      "dateTimeTimeZone": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "dateTime": {"type": "string"},
+          "timeZone": {"type": "string", "nullable": true}
+        }
+      },
+      "itemBody": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "contentType": {"type": "string", "enum": ["text", "html"], "nullable": true},
+          "content": {"type": "string", "nullable": true}
+        }
+      },
+      "location": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "displayName": {"type": "string", "nullable": true}
         }
       },
       "ODataErrors.ODataError": {
