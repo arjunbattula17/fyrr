@@ -24,6 +24,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [HTTP reader auditing](docs/configuration.md#http-audit-log) optionally records returned document IDs. Look up people and API keys with `writer audit` (needs v0.3.0).
 - [API keys](docs/http-users.md#api-keys) can expire at a set time and read only selected sources (needs v0.3.0).
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
+- The [Slack bot example](examples/slack-bot/README.md) searches with each person’s own token and replies privately.
 - [MCP `list_filters`](docs/mcp-tools.md#source-freshness-needs-v030) with `include_sources` shows when fyrr last read each source you can search and when it published the index (needs v0.3.0).
 - The reader accepts [MCP `2026-07-28`](docs/mcp-tools.md#transport) over HTTP and stdio without a handshake (needs v0.3.0).
 - [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
