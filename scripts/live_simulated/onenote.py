@@ -16,20 +16,29 @@ def fixture(work, marker):
     identity = "1-c4a1b7d2e5f64f0d9a3b8c7d6e5f4a3b!21-" + section[2:]
     graph_url = "https://graph.microsoft.com" + base
     page = {
+        "@odata.type": "#microsoft.graph.onenotePage",
         "id": identity,
         "self": f"{graph_url}/pages/{identity}",
         "createdDateTime": "2026-03-01T09:00:00Z",
         "title": "Notes",
         "createdByAppId": "WLID-000000004C12345A",
         "links": {
-            "oneNoteClientUrl": {"href": "onenote:https://example.sharepoint.com/Notes.one"},
-            "oneNoteWebUrl": {"href": "https://example.sharepoint.com/Notes.one"},
+            "@odata.type": "#microsoft.graph.pageLinks",
+            "oneNoteClientUrl": {
+                "@odata.type": "#microsoft.graph.externalLink",
+                "href": "onenote:https://example.sharepoint.com/Notes.one",
+            },
+            "oneNoteWebUrl": {
+                "@odata.type": "#microsoft.graph.externalLink",
+                "href": "https://example.sharepoint.com/Notes.one",
+            },
         },
         "contentUrl": f"{graph_url}/pages/{identity}/content",
         "lastModifiedDateTime": "2026-03-01T10:00:00Z",
         "level": 0,
         "order": 0,
         "parentSection": {
+            "@odata.type": "#microsoft.graph.onenoteSection",
             "id": section,
             "displayName": "Handbook",
             "self": f"{graph_url}/sections/{section}",

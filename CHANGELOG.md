@@ -126,6 +126,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Gmail](docs/connectors/gmail.md#large-labels-needs-v030) can import more than 9,899 messages across content syncs and skips unchanged message bodies (needs v0.3.0).
 - [IMAP](docs/connectors/imap.md#documents) and [Gmail](docs/connectors/gmail.md#documents) now index the HTML text when the plain text is blank. Together with [Outlook](docs/connectors/outlook.md#documents), they index sender and recipient names and addresses (except `Bcc`) and the sent date. Results use the time of receipt. After upgrading to v0.3.0, the next content sync republishes affected messages once and embeds them again in vector namespaces.
 - Web and OneNote quarantine unreadable pages, sync the rest and retry those pages on the next run (needs v0.3.0).
+- [OneNote](docs/connectors/onenote.md#limits) indexes pages without a title or modification time and quarantines pages without a section instead of stopping the scan (needs v0.3.0).
 - SharePoint indexes published pages without a title or modification time and quarantines pages with missing site or publication data, links or incomplete text web parts (needs v0.3.0).
 - Permissions and members syncs recheck files awaiting a download retry after a full content sync, even when the listed version is unchanged (needs v0.3.0).
 - OneDrive and SharePoint quarantine unreadable files, sync the rest and retry failed downloads on the next content sync (needs v0.3.0).
