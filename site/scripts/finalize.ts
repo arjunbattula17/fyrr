@@ -9,6 +9,7 @@ const read = (name: string) => readFile(`src/${name}`, 'utf8');
 const style = await read('base.css');
 const geist = await readFile('.content/geist-sans.css', 'utf8');
 const familjen = `@font-face { font-family: Familjen; src: url(data:font/woff2;base64,${await readFile('src/fonts/familjen.woff2', 'base64')}) format('woff2'); font-weight: 400 700; font-display: block; }\n`;
+const screens = familjen + await read('screens.css');   // large type on flat colours
 async function page(template: string, root: string, current: Parameters<typeof renderHeader>[1], ending: 'end' | 'footer', scripts: string[], font = geist) {
   let html = await read(template);
   const parts: [string, string][] = [['<!--HEAD-->', head], ['/*BASE*/', style + font], ['<!--HEADER-->', renderHeader(root, current)],
@@ -21,11 +22,11 @@ async function page(template: string, root: string, current: Parameters<typeof r
   return html;
 }
 const runs = await readFile('data/homepage-runs.json', 'utf8');
-await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js'], familjen))
+await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js'], screens))
   .replace('/*RUNS*/', () => JSON.stringify(JSON.parse(runs))));
 await writeFile('dist/homepage-runs.json', runs);
 await writeFile('dist/404.html', await page('404.html', '/', undefined, 'footer', []));
-await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-cases', 'end', ['chart.js', 'live.js', 'fog.js', 'ships.js']));
+await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-cases', 'end', ['chart.js', 'coast.js'], screens));
 // The README banner is not part of the site: scripts/render-pictures.mjs photographs .banner/index.html.
 await mkdir('.banner', { recursive: true });
 await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--HEAD-->', () => head).replace('/*BASE*/', () => style + geist)
@@ -51,7 +52,7 @@ await writeFile('dist/llms.txt', [
   '',
   '## Overview',
   '',
-  `- [Use cases](${origin}/use-cases): from one laptop to the whole company, software factories and agent builders`,
+  `- [Use cases](${origin}/use-cases): company-wide search, context for coding agents, software factories, chat over documents, search in your own app and in-house setups, with example questions by team`,
   '- [Source code](https://github.com/fyrr-ai/fyrr): the repository, changelog and issues',
   ...navigation.flatMap(([group]) => ['', `## ${group}`, '', ...docsPages.filter(doc => doc.group === group).map(doc => `- [${doc.title}](${doc.url}): ${doc.description}`)]),
   '',
