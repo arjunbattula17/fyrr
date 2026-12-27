@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import pytest
 import requests
 import test_onedrive as od
+import test_onenote as note
 import test_outlook as ol
 import test_sharepoint as sp
 from fake_http import JsonHandler
@@ -21,6 +22,7 @@ from fyrr_connectors import testkit
 mail = ol.mail
 onedrive_graph = od.graph
 outlook_graph = ol.outlook
+onenote_graph = note.graph
 sharepoint_graph = sp.graph
 
 
@@ -404,6 +406,67 @@ def test_outlook_optional_fields(outlook_graph, mail, subtests, answers):
                         content(**{path: changed})
 
 
+def test_onenote_optional_fields(onenote_graph, subtests, answers, monkeypatch):
+    _, replies, calls, origin = onenote_graph
+    monkeypatch.setenv("FYRR_TEST_READER", "reader")
+    settings = {
+        "api_endpoint": origin,
+        "access_token": {"env": "FYRR_TEST_ONENOTE"},
+        "profiles": [{"user_id": note.OTHER, "access_token": {"env": "FYRR_TEST_READER"}}],
+    }
+    scope = {"owner_id": note.OWNER, "section_id": "1-abc!2"}
+    listing, detail = note.LIST + note.EXPAND, note.PAGE + note.EXPAND
+    content = note.PAGE + "/content"
+    other = deepcopy({**note.ROW, "id": "other"})
+    base = note.PAGE.rsplit("/", 1)[0] + "/other"
+    replies[base + note.EXPAND] = other, {}
+    replies[base + "/content"] = replies[content]
+    continuation = note.LIST + "?$skiptoken=a%2Bb"
+    replies[continuation] = {"value": []}, {}
+    page = {"value": [note.ROW, other], "@odata.nextLink": origin + continuation}
+    replies[listing] = page, {}
+
+    def read():
+        [batch] = scan("onenote", settings, scope, {}, readers=()).content(None)
+        return batch.changes.to_pylist()
+
+    known = {row["root_id"]: row["source_revision"] for row in read()}
+
+    def check(blocked, title="Čtení"):
+        row, sibling = read()
+        text = "\n\nSešit & 東京 🦊\nDalší"
+        assert sibling["sections"][0]["text"] == "Čtení" + text
+        assert row["sections"][0]["text"] == ("\0" if blocked else title + text)
+        grants = next(scan("onenote", settings, scope, known, readers=()).permissions(None))
+        same = known[row["root_id"]] == row["source_revision"]
+        assert [bool(doc.readers) for doc in grants.documents] == [same, True]
+        assert not (blocked and same)
+        return row
+
+    for keys, null, answer in variants(note.LIST, page):
+        with subtests.test(listed=keys, null=null):
+            replies[listing] = answer, {}
+            # A page without an ID could be any of the indexed ones.
+            error = "onenote_page_invalid" if keys[2:] == ("id",) else incomplete(keys, null)
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    read()
+                continue
+            calls.clear()
+            check(blocked=keys[0] == "value")
+            assert (content in calls) == ("parentSection" not in keys)
+    replies[listing] = page, {}
+    for keys, null, answer in variants(note.PAGE, note.ROW):
+        with subtests.test(page=keys, null=null):
+            replies[detail] = answer, {}
+            check(blocked=True)
+            if keys[0] in {"title", "lastModifiedDateTime"}:
+                replies[listing] = {"value": [answer, other]}, {}
+                row = check(False, "(Untitled)" if keys[0] == "title" else "Čtení")
+                assert bool(row["updated_at"]) == (keys[0] == "title")
+        replies.update({listing: (page, {}), detail: (note.ROW, {})})
+
+
 @pytest.mark.usefixtures("answers")
 def test_delegated_evidence(sharepoint_graph, subtests):
     responses = sharepoint_graph.responses
@@ -455,7 +518,7 @@ def test_delegated_evidence(sharepoint_graph, subtests):
                         assert doc.readers  # Quarantining a page leaves the library readable.
 
 
-@pytest.mark.parametrize("provider", ["onedrive", "outlook", "sharepoint"])
+@pytest.mark.parametrize("provider", ["onedrive", "onenote", "outlook", "sharepoint"])
 def test_simulated_answers(provider, monkeypatch, tmp_path, answers):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))
     module = import_module("live_simulated." + provider)

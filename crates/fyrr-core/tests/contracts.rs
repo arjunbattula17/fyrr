@@ -157,6 +157,46 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
     }
     check::<ContentManifest>("fixtures/contracts/content-manifest/manifest.json", "7.0");
     check::<PolicyArtifact>("fixtures/contracts/policy-artifact/valid.json", "6.0");
+    let mut policy = common::read_json("fixtures/contracts/policy-artifact/valid.json");
+    policy["hidden_documents"] = json!([{"source_id":"s","root_id":"článek '1'"}]);
+    assert!(parse::<PolicyArtifact>(&policy).is_err());
+    policy["schema_version"] = json!("7.0");
+    assert!(parse::<PolicyArtifact>(&policy).is_ok());
+    policy["hidden_rows"] =
+        json!({"dataset_version": 3, "ranges": [[0, 65537], [4294967296u64, 4294967297u64]]});
+    for embedding in [policy["settings"]["embedding"].clone(), Value::Null] {
+        policy["settings"]["embedding"] = embedding;
+        common::assert_valid(
+            "schemas/policy-artifact-hidden.schema.json",
+            &policy,
+            "hidden",
+        );
+        assert!(parse::<PolicyArtifact>(&policy).is_ok());
+    }
+    let parsed = parse::<PolicyArtifact>(&policy).unwrap();
+    assert_eq!(
+        parsed.hidden_at(3),
+        Some([[0, 65537], [4294967296, 4294967297]].as_slice())
+    );
+    assert_eq!(parsed.hidden_at(2), None);
+    for malformed in [
+        json!([[1]]),
+        json!([[1, 1]]),
+        json!([[2, 1]]),
+        json!([[1, 3], [3, 5]]),
+        json!([[1, 4], [3, 5]]),
+        json!([[5, 6], [1, 2]]),
+        json!([[0, u64::MAX]]),
+        json!([[0, 32_000_000], [40_000_000, 72_000_001]]),
+    ] {
+        policy["hidden_rows"]["ranges"] = malformed;
+        assert!(parse::<PolicyArtifact>(&policy).is_err());
+    }
+    policy.as_object_mut().unwrap().remove("hidden_rows");
+    policy["hidden_documents"] = json!([]);
+    assert!(parse::<PolicyArtifact>(&policy).is_err());
+    policy["hidden_documents"] = json!([{"source_id":"s","root_id":""}]);
+    assert!(parse::<PolicyArtifact>(&policy).is_err());
 }
 
 #[test]
@@ -570,7 +610,7 @@ fn add_future_fields(value: &mut Value) {
 fn unread_major<T: Contract>() -> String {
     format!(
         "{}.0",
-        T::VECTORLESS_VERSION.unwrap_or(T::VERSION).major + 1
+        T::VERSIONS.iter().max().unwrap_or(&T::VERSION).major + 1
     )
 }
 
