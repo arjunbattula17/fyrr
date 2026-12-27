@@ -4,6 +4,7 @@ import json
 import re
 from copy import deepcopy
 from importlib import import_module
+from itertools import product
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -394,7 +395,7 @@ def test_teams_optional_fields(teams_graph, subtests, answers):
     rows = next(scan("teams", settings, scope, {}, readers=()).content(None)).changes.to_pylist()
     proven.update({row["root_id"]: row["source_revision"] for row in rows})
     assert all(doc.readers for doc in grants(page))
-    for key in (
+    keys = (
         "body",
         "channelIdentity",
         "deletedDateTime",
@@ -402,15 +403,21 @@ def test_teams_optional_fields(teams_graph, subtests, answers):
         "policyViolation",
         "replyToId",
         "webUrl",
-    ):
-        with subtests.test(missing_everywhere=key):
+    )
+    for key, where in product(keys, ("posts", "replies", "both")):
+        # Only a reply needs replyToId.
+        if (key, where) == ("replyToId", "posts"):
+            continue
+        with subtests.test(missing_everywhere=key, where=where):
             answer = deepcopy(page)
-            # Only a reply needs replyToId, so a post without replies does not prove it.
             answer["value"].append({**chat.message("9"), "replies": []})
             answer["@odata.count"] = 3
             for item in answer["value"]:
-                for message in (item, *item["replies"]):
-                    del message[key]
+                if where != "replies":
+                    del item[key]
+                if where != "posts":
+                    for reply in item["replies"]:
+                        del reply[key]
             revoked = grants(answer)
             assert len(revoked) == 2 and not any(doc.readers for doc in revoked)
             source = scan("teams", settings, scope, known)
@@ -419,7 +426,7 @@ def test_teams_optional_fields(teams_graph, subtests, answers):
             with pytest.raises(ValueError, match="teams_message_invalid"):
                 for batch in source.content(None):
                     changes += batch.changes.to_pylist()
-            assert key == "replyToId" or not changes
+            assert where == "replies" or key == "replyToId" or not changes
             assert all(not row["root_id"].endswith((":7", ":8")) for row in changes)
     # One bad reply among good messages of the same thread takes only this thread along.
     first, second = deepcopy(page["value"])

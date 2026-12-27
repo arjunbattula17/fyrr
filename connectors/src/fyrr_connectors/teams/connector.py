@@ -158,16 +158,16 @@ def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | 
         or "\\" in url
     ):
         raise ValueError("teams_scope_mismatch")
+    part = "post" if parent is None else "reply"
     checks = {
-        "fields": None not in (url, kind, modified, team, channel)
+        part: None not in (url, kind, modified, team, channel)
+        and (parent is None or reply_to is not None)
         and item.keys() >= {"deletedDateTime", "policyViolation"},
-        "text": None not in (body.get("content"), body.get("contentType")),
+        f"{part} text": None not in (body.get("content"), body.get("contentType")),
     }
-    if parent is not None:
-        checks["parent"] = reply_to is not None
     shown = {name for name, passed in checks.items() if passed}
     lacking = checks.keys() - shown
-    if lacking - {"text"}:
+    if part in lacking:
         stamp = _timestamp(modified) if modified else None
         first = stamp or datetime.fromtimestamp(0, UTC)
         return _Message(first, stamp, "", f"Teams message {identity}", "\0", shown, lacking)
