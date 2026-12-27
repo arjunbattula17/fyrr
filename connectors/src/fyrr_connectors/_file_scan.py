@@ -6,6 +6,7 @@ from dataclasses import replace
 from itertools import islice
 from uuid import uuid4
 
+from ._files import TEXT
 from ._item_scan import ItemError
 from ._snapshot import File, SyncedSnapshot
 from .arrow import Upsert, document_changes
@@ -127,7 +128,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 and not self.context.full
                 and doc.size == 0
                 and doc.root_id not in known
-                and doc.title.lower().endswith((".txt", ".md"))
+                and doc.title.lower().endswith(TEXT)
             ):
                 if skipped is None:
                     skipped = doc.root_id, doc.version
