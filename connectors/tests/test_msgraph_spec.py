@@ -345,16 +345,30 @@ def test_outlook_calendar_optional_fields(calendar_graph, subtests, answers):
                 assert not event
             else:
                 assert event[0]["sections"] == [{"text": texts.get(keys[-1], "\0")}]
+    for key, error in (
+        ("isCancelled", "visibility"),
+        ("isDraft", "visibility"),
+        ("sensitivity", "visibility"),
+        ("body", "event"),
+    ):
+        with subtests.test(missing_everywhere=key):
+            views["primary"] = {
+                "value": [{k: v for k, v in event.items() if k != key} for event in page["value"]]
+            }
+            # A token for Calendars.ReadBasic must not empty the index.
+            with pytest.raises(ValueError, match=f"outlook_calendar_{error}_invalid"):
+                run("content")
     # A private event must go even if no other event can be read.
     event, sibling = page["value"]
     outside = {"id": "E3", "start": oc.midnight("2026-04-01"), "end": oc.midnight("2026-04-02")}
     views["primary"] = {
         "value": [
             {**event, "sensitivity": "private"},
-            {**sibling, "webLink": None},
+            {**sibling, "webLink": None, "body": None},
             {**event, **outside, "webLink": None},
         ]
     }
+    html = {**oc.EVENT["body"], "content": "<!--x-->a &lt; b", "contentType": None}
     known = {f"outlook-calendar:{oc.OWNER}:AAMk+/A=:{key}": "old" for key in ("E1", "E2", "E3")}
     batches = scan("outlook-calendar", settings, oc.SCOPE, known).content(None)
     changes = [row for batch in batches for row in batch.changes.to_pylist()]
@@ -363,6 +377,9 @@ def test_outlook_calendar_optional_fields(calendar_graph, subtests, answers):
         "E2": "upsert",
         "E3": "delete",
     }
+    views["primary"] = {"value": [{**oc.EVENT, "body": html}]}
+    [row] = run("content")["changes"]
+    assert row["sections"][0]["text"].endswith("\n\na < b")
 
 
 @pytest.mark.usefixtures("answers")

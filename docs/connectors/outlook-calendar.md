@@ -90,10 +90,13 @@ Microsoft Graph may leave out details of an event. The other events keep syncing
 | Missing | Result |
 | --- | --- |
 | Subject, text, location, event type or the all-day mark | The event is indexed without it. |
+| Text format | The text is read as HTML. |
 | Link, version, start or end | The event goes into [quarantine](../architecture.md#terms). |
 | Sensitivity, or whether it is cancelled or a draft | Nobody finds the event, and its indexed copy is removed. |
 
-The sync fails if an event has no ID.
+The sync fails if an event has no ID. It also fails if no event shows its text, or none
+shows whether it is private. Then the token may have only `Calendars.ReadBasic`. A failed
+sync keeps what is already indexed.
 
 ## Synchronized access
 

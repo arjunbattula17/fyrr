@@ -89,7 +89,7 @@ def _event(item: dict, scope: Scope, start: str, end: str) -> Document | None:
             span += "\nAll day"
         if place.strip():
             span += "\n" + place.strip()
-        if content := text(content) if body.get("contentType") == "html" else content:
+        if content := content if body.get("contentType") == "text" else text(content):
             span += "\n\n" + content
     return _Event(
         change_key=key or "",
@@ -121,6 +121,8 @@ class OutlookCalendar(GraphSnapshot[Scope]):
             "$top": "25",
         }
         seen: set[str] = set()
+        proven = unclear = False
+        textless: list[Document] | None = []
         with self._client(Prefer=_PREFER) as api:
             for item in pages(api, path, params=params):
                 identity, label = item.get("id"), item.get("sensitivity")
@@ -138,9 +140,28 @@ class OutlookCalendar(GraphSnapshot[Scope]):
                 if identity in seen:
                     raise ValueError("outlook_calendar_listing_invalid")
                 seen.add(identity)
+                known = None not in (*flags, label)
+                proven = proven or known
+                unclear = unclear or not known
+                body = item.get("body")
                 if (
-                    flags == (False, False)
-                    and label == "normal"
-                    and (event := _event(item, scope, start, end))
+                    textless is not None
+                    and isinstance(body, dict)
+                    and body.get("content") is not None
                 ):
+                    yield from textless
+                    textless = None
+                if (
+                    flags != (False, False)
+                    or label != "normal"
+                    or not (event := _event(item, scope, start, end))
+                ):
+                    continue
+                if textless is None:
                     yield event
+                else:
+                    textless.append(event)
+        if unclear and not proven:
+            raise ValueError("outlook_calendar_visibility_invalid")
+        if textless:
+            raise ValueError("outlook_calendar_event_invalid")
