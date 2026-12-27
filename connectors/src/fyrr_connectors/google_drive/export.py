@@ -74,11 +74,28 @@ class _Budget:
         return text
 
 
-def document(data: bytes, limit: int, title: str | None = None) -> list[Section]:
+def _utf8(data: bytes) -> str:
     try:
-        text = data.decode("utf-8-sig")
+        return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise Unexportable("export is not UTF-8") from None
+
+
+def text_upload(data: bytes, ext: str) -> str:
+    """Keep the original text, including quoted CSV fields and line breaks."""
+    text = _utf8(data)
+    if re.search(r"[\x00-\x08\x0b\x0e-\x1f\x7f]", text):
+        raise Unexportable("binary upload")
+    if ext == "csv":
+        # Ignore quoted blanks but keep quoted delimiters and escaped quotes as data.
+        remaining = re.sub(r'(?<!")"\s*"(?!")', "", text)
+        if not re.search(r"[^\s,;|]", remaining):
+            return ""
+    return text
+
+
+def document(data: bytes, limit: int, title: str | None = None) -> list[Section]:
+    text = _utf8(data)
     budget = _Budget(limit)
     sections: list[Section] = []
     label: str | None = None
