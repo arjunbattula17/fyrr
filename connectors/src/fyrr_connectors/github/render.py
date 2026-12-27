@@ -24,6 +24,8 @@ from .tree import FileRef
 FORMAT = "1"
 #: How a file becomes sections; a new value republishes every file once.
 FILE_FORMAT = "3"
+#: Include the short SHA as a separate term for the default analyzer.
+COMMIT_FORMAT = "2"
 #: The files split at their Markdown headings; any other file is one section.
 MARKDOWN = {".md", ".markdown"}
 
@@ -326,3 +328,30 @@ def file(
             "github.com", commit.get("author") if isinstance(commit, dict) else None
         ),
     )
+
+
+def commit(
+    repo: Repository,
+    branch: str,
+    key: str,
+    message: str,
+    paths: list[str],
+    truncated: bool,
+    limit: int,
+) -> Rendered:
+    body = "\n".join([key, key[:12], message, *paths])
+    if truncated:
+        body += "\n[Changed paths truncated]"
+    metadata = Metadata(
+        source_uri=f"https://github.com/{repo.name}/commit/{key}",
+        source_type="github-commit",
+        title=fit(message.partition("\n")[0]) or key,
+        project=repo.name,
+        connector_map={
+            "repository_id": repo.id,
+            "branch": branch,
+            "commit_sha": key,
+            "paths_truncated": truncated,
+        },
+    )
+    return finish(metadata, [Section(text=text(body, limit))], key, limit)
