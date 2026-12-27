@@ -492,9 +492,6 @@ class ReviewConnector(Connector):
             os._exit(17)
         if mode == "fds":
             _report_descriptors(data["fd_report"])
-        if mode == "kill-worker":
-            os.kill(os.getppid(), signal.SIGKILL)
-            time.sleep(60)
         if mode.startswith("child-"):
             child = subprocess.Popen(
                 ["/bin/sleep", "60"], start_new_session=data.get("detached", False)
@@ -509,8 +506,17 @@ class ReviewConnector(Connector):
                 channel.connect("\0" + _worker_result_name())
                 channel.sendall(b"x" * ((1 << 20) + 1))
                 time.sleep(60)
+            if mode == "child-memory":
+                # Dirty each page so a resident-memory monitor sees the allocation.
+                block = bytearray(640 << 20)
+                for offset in range(0, len(block), 4096):
+                    block[offset] = 1
+                time.sleep(60)
             if mode == "child-timeout":
                 time.sleep(60)
+        if mode in ("kill-worker", "child-kill-worker"):
+            os.kill(os.getppid(), signal.SIGKILL)
+            time.sleep(60)
         if mode.startswith("result-"):
             payload = {"kinds": [], "error": None}
             if mode == "result-error":
