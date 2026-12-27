@@ -7,6 +7,81 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
+#[test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+fn tools_writer_diagnostics_on_storage() {
+    let (config, _root, _) = fixture();
+    let mut server = Mcp::spawn(
+        super::hosts::worker_command(&config).args(["writer", "mcp"]),
+        None,
+    );
+    server.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}));
+    let list = server.read();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+    for (name, args) in [
+        (
+            "writer_explain",
+            json!({"person":"test","source":"allowed","root_id":"r0"}),
+        ),
+        ("writer_status", json!({"sync":true})),
+        ("writer_sync", json!({})),
+    ] {
+        assert_eq!(server.call(name, args)["isError"], true);
+    }
+    let status = body(server.call("writer_status", json!({})));
+    assert_eq!(status["sources"]["allowed"]["documents"], 11);
+    assert!(status["sources"]["allowed"]["last_failure"].is_null());
+    for marker in [
+        "HIDDEN_LENGTH_AND_TEXT",
+        "exactneedle",
+        "hidden-label",
+        "hidden-author",
+        "lance_dataset",
+    ] {
+        assert!(!status.to_string().contains(marker));
+    }
+    server.finish(false);
+
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let directory = super::directory::snapshot(&loaded.config, "file");
+    let snapshot = super::directory::snapshot_config(&config, &directory);
+    let pull = || super::hosts::command(&snapshot, &["writer", "sync", "--directory"]);
+    assert_eq!(pull()["changed"], true);
+    let mut server = Mcp::spawn(
+        super::hosts::worker_command(&snapshot).args(["writer", "mcp"]),
+        None,
+    );
+    fyrr_core::clock::advance(std::time::Duration::from_secs(20 * 60)).unwrap();
+    let old = body(server.call("writer_status", json!({})));
+    assert!(
+        old["directory"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("sync --directory")
+    );
+    assert_eq!(pull()["changed"], false);
+    let fresh = body(server.call("writer_status", json!({})));
+    assert_eq!(
+        fresh["directory"]["last_read_at"],
+        old["directory"]["last_read_at"]
+    );
+    assert_ne!(
+        fresh["directory"]["last_pull_at"],
+        old["directory"]["last_pull_at"]
+    );
+    assert!(fresh["directory"]["next"].is_null(), "{fresh}");
+    for source in ["", "unknown"] {
+        let result = server.call("writer_check", json!({"source":source}));
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["structuredContent"]["next"]
+                .as_str()
+                .unwrap()
+                .contains("writer_status")
+        );
+    }
+}
+
 /// What the reader signs a cursor of the published namespace with.
 async fn cursor_signature(config: &Path, payload: &str) -> String {
     let incarnation = super::hosts::publication(config).await.1.incarnation;
@@ -35,6 +110,11 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         counts["source_types"]["values"],
         json!([{"value":"test.doc","count":10}])
     );
+    let labels = counts["attributes"]["test.label"]["values"]
+        .as_array()
+        .unwrap();
+    assert_eq!(labels.len(), 10);
+    assert_eq!(labels.last().unwrap(), &json!({"value":"split","count":1}));
     assert!(!counts.to_string().contains("hidden-"));
     assert!(
         counts["metadata"]["telemetry"]["filter_rows_scanned"]
@@ -1644,7 +1724,13 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                 .map(|section| json!({"text": body, "readers": null,
                                      "location": {"kind": "heading", "label": format!("t{section}")}}))
                 .collect();
-            json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t",
+            let mut attributes = vec![format!("test.label=t{n}"), "assignee=Řehoř".into(), "assignee=Řehoř".into()];
+            if n == 1 {
+                attributes.push(format!("long={}", "é".repeat(193)));
+                attributes.push(format!("long={}", "é".repeat(192)));
+                attributes.extend((0..16).map(|i| format!("z{i:02}=extra")));
+            }
+            json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t", "attributes":attributes,
                    "sections": sections,
                    "author": "Ada", "updated_at": format!("2026-09-{:02}T12:00:00+00:00", 10 + n % 3),
                    "project": (n % 5 != 0).then_some("web"),
@@ -1712,6 +1798,15 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nuser_requests_per_minute=100000\n")
     })
     .await;
+    for source in ["allowed", "unknown"] {
+        let request = json!({"me":"author","order":"updated_at","sources":[source]});
+        assert_eq!(
+            reader
+                .post(key("all"), "dense-fixture/query", &request)
+                .await,
+            (400, json!({"error":"me_requires_linked_account"}))
+        );
+    }
     let count = json!([{"op": "count"}]);
     let by =
         |field: &str, op: &str, value: Value| json!({"field": field, "op": op, "value": value});
@@ -1754,6 +1849,28 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
             json!([{"value": "web", "count": web}])
         };
         assert_eq!(listed["projects"]["values"], expected, "{name}");
+        let labels = &listed["attributes"]["test.label"];
+        match name {
+            "all" => {
+                assert_eq!(labels, &json!({"status":"too_many","values":[]}));
+                assert_eq!(listed["attributes_truncated"], true);
+                assert_eq!(listed["attributes"].as_object().unwrap().len(), 16);
+                assert!(listed["attributes"]["z13"].is_null());
+                assert_eq!(
+                    listed["attributes"]["long"]["values"],
+                    json!([{"value":"é".repeat(192),"count":1}])
+                );
+                assert_eq!(
+                    listed["attributes"]["assignee"]["values"],
+                    json!([{"value":"Řehoř","count":100}])
+                );
+            }
+            "none" => assert_eq!(listed["attributes"], json!({})),
+            _ => assert_eq!(
+                labels["values"].as_array().unwrap().len(),
+                (0..100).filter(|n| holds(*n)).count()
+            ),
+        }
         // The rows of a `search` are still those of its caller.
         let searched = body(
             reader

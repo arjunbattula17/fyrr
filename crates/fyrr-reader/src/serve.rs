@@ -339,7 +339,7 @@ pub(crate) struct McpService {
     native_slots: Arc<tokio::sync::Semaphore>,
     http: bool,
     folder_failure: Option<std::path::PathBuf>,
-    mcp_format: fyrr_core::config::McpFormat,
+    pub(crate) mcp_format: fyrr_core::config::McpFormat,
     /// `reader.max_response_bytes`, which also bounds a ChatGPT `fetch`.
     max_response_bytes: Option<usize>,
     instructions: Option<String>,
@@ -603,9 +603,9 @@ pub(crate) struct Room {
     pub(crate) asks: mpsc::UnboundedSender<(String, Arc<RoomReply>)>,
     pub(crate) reply: Arc<RoomReply>,
 }
-#[cfg(feature = "writer-support")]
-pub use stdio::serve_folder;
 pub(crate) use stdio::serve_stdio;
+#[cfg(feature = "writer-support")]
+pub use stdio::{serve_diagnostics, serve_folder};
 
 #[cfg(test)]
 use stdio::StdioTransport;

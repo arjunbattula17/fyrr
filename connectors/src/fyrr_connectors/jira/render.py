@@ -5,11 +5,13 @@ import json
 import unicodedata
 from datetime import datetime
 
+from .._filters import accounts, attributes, name
 from ..arrow import Location, Metadata, Section
 from ..validate import MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .adf import ADFError, text
 from .comments import visibility_signature
 from .feeds import IssueBinding
+from .members import actor_id
 
 FORMAT = "jira-1"
 
@@ -43,6 +45,18 @@ def byline(comment):
     if not name:
         return "unknown:"
     return f"{name} (customer):" if author.get("accountType") == "customer" else f"{name}:"
+
+
+def issue_attributes(issue) -> tuple[str, ...]:
+    fields = issue["fields"]
+    return (
+        "jira.key=" + issue["key"],
+        *attributes(
+            type=name(fields.get("issuetype"), "name"),
+            priority=name(fields.get("priority"), "name"),
+            assignee=name(fields.get("assignee"), "displayName"),
+        ),
+    )
 
 
 def document(identity, project, issue, comments, context, targets=(), dynamic=False, groups=()):
@@ -165,6 +179,14 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
         context.readers if context.permissions == "fixed" else (),
     ]
     digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, default=str).encode()).hexdigest()
+    if context.permissions == "sync":
+
+        def actor(field):
+            person = fields.get(field)
+            uid = person.get("accountId") if isinstance(person, dict) else None
+            return actor_id(identity.cloud, uid)
+
+        meta = accounts(meta, actor("reporter"), actor("assignee"))
     return binding.revision(digest), meta, sections
 
 

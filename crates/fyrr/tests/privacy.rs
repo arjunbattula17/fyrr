@@ -292,6 +292,26 @@ fn directory_snapshot_errors_never_echo_private_input() {
         &sandbox,
         "directory snapshot diagnostics",
     );
+    let account = sentinels.mark("account");
+    let links = sandbox.input("links.json", &format!(r#"[{{"source":"s","account":"{account}","person":"{marker}@example.test","{marker}":1}}]"#));
+    let settings = std::fs::read_to_string(&config).unwrap();
+    let (base, _) = settings.split_once("[identity.directory]").unwrap();
+    std::fs::write(&config,format!("{base}[identity.directory]\nprovider='scim'\nissuer='https://issuer.test'\ncredentials={{env='SCIM_TOKEN'}}\nverified_domains=['example.test']\nlinks_file='{}'\n",links.display())).unwrap();
+    for (args, code) in [
+        (
+            &["writer", "sync", "--directory"][..],
+            "directory_links_invalid",
+        ),
+        (&["writer", "unlinked-accounts"][..], "terminal"),
+    ] {
+        let result = sandbox.configured(&config, args.iter().copied(), &[]);
+        assert_clean(&sentinels, &result, &sandbox, "account links");
+        assert!(
+            !result.status.success() && common::text(&result).1.contains(code),
+            "{:?}",
+            common::text(&result)
+        );
+    }
 }
 
 #[test]
@@ -358,6 +378,41 @@ fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
         );
         assert_clean(&sentinels, &result, &sandbox, "public output paths");
     }
+}
+
+#[test]
+fn connect_requires_readers_and_consent_before_sign_in() {
+    let sandbox = Sandbox::new("privacy-connect");
+    let mut markers = Sentinels::new();
+    let reader = format!("grp:{}", markers.mark("reader"));
+    let config = sandbox.input("connect.toml", &format!(
+        "[namespace]\nname='notes'\n[storage]\nuri='file://{}/store'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n[identity]\nhashing_key={{env='FYRR_IDENTITY_KEY'}}\nencryption_key={{env='CONNECT_KEY'}}\n", sandbox.output().display()));
+    let mut args = vec![
+        "writer",
+        "connect",
+        "onedrive",
+        "--client-id",
+        "11111111-2222-3333-4444-555555555555",
+        "--no-browser",
+    ];
+    for (extra, status, message) in [
+        (vec![], 2, "--reader"),
+        (vec!["--reader", &reader], 1, "Files.Read"),
+    ] {
+        args.extend(extra);
+        let output = sandbox.configured(&config, &args, &[("CONNECT_KEY", &"ab".repeat(32))]);
+        assert_clean(&markers, &output, &sandbox, "connect");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.stdout.is_empty() && !stderr.contains("/authorize"));
+        let (status, message) = if cfg!(feature = "writer") {
+            (status, message)
+        } else {
+            (69, "reader-only")
+        };
+        assert_eq!(output.status.code(), Some(status), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert!(!sandbox.output().join("store").exists());
 }
 
 #[test]
@@ -583,6 +638,15 @@ mod providers {
             ));
             let path = sandbox.input(&format!("{name}.toml"), &config);
             let path = path.to_str().expect("path");
+            let mut server = crate::dense_path::mcp::Mcp::spawn(
+                sandbox
+                    .configured_command(path.as_ref(), ["writer", "mcp"])
+                    .env("NOTION_SENTINEL_TOKEN", &secret),
+                Some(&sandbox.output().join("mcp.stderr")),
+            );
+            let result = server.call("config_check", serde_json::json!({}));
+            assert_eq!(result["isError"], !valid);
+            assert!(sentinels.found_in(&result.to_string()).is_empty());
             for command in ["check", "show"] {
                 let output = sandbox.run(
                     ["--config", path, "config", command],
@@ -680,6 +744,30 @@ mod providers {
             "{stdout}"
         );
         assert_clean(&sentinels, &output, &sandbox, "failing providers");
+
+        let storage = sandbox.output().join("storage");
+        let local = format!(
+            "[namespace]\nname='privacy'\n[storage]\nuri='file://{}'\n\
+             [identity]\nhashing_key={{env='FYRR_IDENTITY_KEY'}}\n{config}",
+            storage.display()
+        );
+        let path = sandbox.input("local.toml", &local);
+        let run = |args: &[&str]| {
+            let output = sandbox.configured(&path, args, &[]);
+            assert_clean(&sentinels, &output, &sandbox, "source failure");
+            output
+        };
+        let created = run(&["writer", "namespace", "create"]);
+        assert!(created.status.success(), "{:?}", common::text(&created));
+        let sync = run(&["writer", "sync", "raise"]);
+        assert_eq!(sync.status.code(), Some(1), "{:?}", common::text(&sync));
+        let status = run(&["writer", "status", "--sources"]);
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(
+            report["sources"]["raise"]["last_failure"]["code"], "provider_failure",
+            "{report}"
+        );
+        assert!(report["sources"]["exit"]["last_failure"].is_null());
     }
 
     /// GitHub App keys use only environment references; config commands never reveal them.
@@ -991,6 +1079,12 @@ mod providers {
             "child-error",
             "child-exit",
             "child-timeout",
+            "child-memory",
+            // The Linux fixture probes an abstract socket via /proc. On
+            // Darwin make the worker fail while the host and child are live.
+            #[cfg(target_os = "macos")]
+            "child-kill-worker",
+            #[cfg(not(target_os = "macos"))]
             "child-parent-error",
         ] {
             let mut sentinels = Sentinels::new();
@@ -1001,15 +1095,16 @@ mod providers {
             data["pid_file"] = pid_file.to_str().unwrap().into();
             data["detached"] = detached.into();
             let fixture = sandbox.input("docs.json", &data.to_string());
-            let config = sandbox.input(
-                "fyrr.toml",
-                &config_with(&source(
-                    "review",
-                    "sentinel-review",
-                    &fixture,
-                    &format!("mode = \"{mode}\""),
-                )),
+            let mut source = source(
+                "review",
+                "sentinel-review",
+                &fixture,
+                &format!("mode = \"{mode}\""),
             );
+            if mode == "child-memory" {
+                source.push_str("\n[writer]\nworker_memory_max_bytes = '512MiB'\n");
+            }
+            let config = sandbox.input("fyrr.toml", &config_with(&source));
             // Watchdog also bounds the test when the old blocking reader regresses.
             let mut command = common::fyrr();
             command
@@ -1048,6 +1143,11 @@ mod providers {
             }
             let output = child.wait_with_output().unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
+            #[cfg(target_os = "macos")]
+            #[allow(unsafe_code)]
+            // SAFETY: signal zero checks existence without sending a signal.
+            let alive = |pid: u32| unsafe { libc::kill(pid as i32, 0) == 0 };
+            #[cfg(not(target_os = "macos"))]
             let alive = |pid: u32| {
                 std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .ok()
@@ -1060,6 +1160,9 @@ mod providers {
                 while alive(pid) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                #[cfg(target_os = "macos")]
+                let survived = alive(pid);
+                #[cfg(not(target_os = "macos"))]
                 let survived = std::path::Path::new(&format!("/proc/{pid}/stat")).exists();
                 if survived {
                     let _ = std::process::Command::new("/bin/kill")
@@ -1077,6 +1180,12 @@ mod providers {
                 );
             }
             assert!(completed, "{mode}: CLI exceeded watchdog");
+            if mode == "child-memory" {
+                assert!(
+                    !common::text(&output).0.contains("timed out"),
+                    "memory limit missed"
+                );
+            }
             assert_eq!(
                 output.status.code(),
                 Some(if mode == "child-success" { 0 } else { 1 }),
@@ -1361,6 +1470,26 @@ mod providers {
             || pid_file.exists().then_some(()).ok_or("no pid file"),
         );
         // The worker is the supervisor's child, and leads its own process group.
+        #[cfg(target_os = "macos")]
+        let processes = |column: usize, id: u32| -> Vec<u32> {
+            let ps = std::process::Command::new("ps")
+                .args(["-axo", "pid=,ppid=,pgid="])
+                .output()
+                .unwrap();
+            assert!(ps.status.success());
+            String::from_utf8(ps.stdout)
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let pid = fields.next()?.parse().ok()?;
+                    (fields.nth(column)?.parse::<u32>().ok()? == id).then_some(pid)
+                })
+                .collect()
+        };
+        #[cfg(target_os = "macos")]
+        let children = |pid| processes(0, pid);
+        #[cfg(target_os = "linux")]
         let children = |pid: u32| -> Vec<u32> {
             std::fs::read_dir(format!("/proc/{pid}/task"))
                 .into_iter()
@@ -1378,6 +1507,9 @@ mod providers {
         assert_eq!(workers.len(), 1, "{workers:?}");
         let group = workers[0];
         // Live members of the group: state and process group from `/proc/<pid>/stat`.
+        #[cfg(target_os = "macos")]
+        let members = || processes(1, group);
+        #[cfg(target_os = "linux")]
         let members = || -> Vec<u32> {
             std::fs::read_dir("/proc")
                 .unwrap()
@@ -1683,6 +1815,22 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
         String::from_utf8_lossy(&result.stderr)
     );
     assert_clean(&sentinels, &result, &sandbox, "published directory user");
+    // Omit both sources. Their warning lists must name only source IDs.
+    let text = std::fs::read_to_string(&config).unwrap();
+    let omitted = sandbox.input("omitted.toml", text.split_once("[[sources]]").unwrap().0);
+    {
+        let mut server = crate::dense_path::mcp::Mcp::spawn(
+            &mut sandbox.configured_command(&omitted, ["writer", "mcp"]),
+            Some(&sandbox.output().join("mcp.stderr")),
+        );
+        let status = server.call("writer_status", json!({}));
+        assert!(sentinels.found_in(&status.to_string()).is_empty());
+        assert!(document.found_in(&status.to_string()).is_empty());
+        assert_eq!(status["isError"], false);
+        let report = &status["structuredContent"];
+        assert_eq!(report["unsynced_sources"], json!(["incremental"]));
+        assert_eq!(report["kept_reader_sources"], json!(["secret-source"]));
+    }
     // The reader's metrics listener, scraped after a query by namespace path
     // with an API key, carries no namespace, query, key or document value.
     const TAIL: &str = "Zk9Qm3Xw7Vb1Nc5Hd2Fg8Jt4Ls6Pr0Ay";

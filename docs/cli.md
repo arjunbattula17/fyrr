@@ -229,13 +229,16 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer namespace recovery accept-backup-rights` | On a copy: serves the rights from the backup, because they cannot be read again. [Details](#open-the-recovery-gate-of-a-copy). |
 | `writer namespace delete [--export DIR] [--delete-data NAME]` | Without a flag, prints the plan. With one, deletes the namespace and all its data. [Details](#delete-a-namespace). |
 | `writer namespace list [--prefix P] [--page-size N [--cursor C]]` | Prints the names of the namespaces in the storage root. [Details](#create-freeze-and-list-namespaces). |
+| `writer connect PROVIDER --client-id ID --reader READER… [--no-browser]` | [Connect OneDrive](#connect-onedrive) in a browser and print a source (needs v0.3.0). |
 | `writer check SOURCE` | Tests the connection and counts what one source can see before the first sync (needs v0.3.0). [Details](#check-a-source). |
 | `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION] [--json]` | Reads the sources and prepares what changed. Runs `--jobs` (default `4`, 1–256) sources at once and stops a worker after `--timeout` (default `10m`). [Details](#sync-sources). |
 | `writer sync --directory [--timeout DURATION]` | Reads the users and groups of the configured directory and publishes them. [Details](#sync-the-directory). |
 | `writer commit [--stage-timings]` | Publishes what the syncs prepared. [Details](#commit). |
 | `writer commit --receipt ENVELOPE_ID` | Prints which publication applied an envelope. Writes nothing. [Details](#look-up-a-receipt). |
 | `writer serve [--jobs N] [--timeout DURATION]` | Syncs, commits and maintains until you stop it. Runs `--jobs` (default `4`, 1–256) workers at once and stops each after `--timeout` (default `10m`). [Details](#serve). |
+| `writer mcp [--allow-explain]` | [Diagnose problems over stdio](#writer-diagnostics) on the writer host (needs v0.3.0). |
 | `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
+| `writer unlinked-accounts` | Lists active source accounts without a person on the writer host. Requires a terminal. [Complete the links file](identity.md#link-source-accounts-to-people) (needs v0.3.0). |
 | `writer explain --person PERSON --source SOURCE --root-id ID` | [Explain access](#explain-access) to one document on the writer host (needs v0.3.0). |
 | `writer explain --person PERSON --url URL` | Look up a published document by its exact source URL (needs v0.3.0). |
 | `writer maintain` | Removes deleted data, compacts files and updates indexes. [Details](#maintain). |
@@ -247,6 +250,24 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer source purge SOURCE [--confirm]` | Without `--confirm`, prints the plan. With it, retires the source and deletes its data. [Details](#retire-and-purge-a-source). |
 | `writer keys` | Publishes the configured API keys. [Details](#publish-api-keys). |
 | `writer credential --name NAME --from-env VARIABLE` | Stores the value of a variable as an encrypted credential. [Details](#store-a-credential). |
+
+### Connect OneDrive
+
+**Needs v0.3.0.** The only provider is `onedrive`. [Register a public app](connectors/onedrive.md#browser-sign-in)
+and use its application ID with an existing namespace and [encryption key](#store-a-credential).
+
+```sh
+fyrr writer connect onedrive --client-id "$CLIENT_ID" --reader grp:engineering
+```
+
+Repeat `--reader` for each user (`usr:ID`) or group (`grp:ID`). All get every
+indexed file in the folder. Confirm `Files.Read` with `y`. The command prints
+the link to stderr and runs `xdg-open` unless you pass `--no-browser`.
+[Over SSH](connectors/onedrive.md#browser-sign-in), forward the port first.
+
+Enter a folder number to [store the credential](#store-a-credential) and print
+TOML to stdout. Press Enter to cancel without writing. The command never edits
+your configuration or starts a sync.
 
 ### Check a source
 
@@ -296,9 +317,10 @@ A dry run keeps its own report and does not take `--json`.
 - **Quarantined** counts changes the writer set aside this run. When the count
   is positive, the terminal shows the reasons, for example
   `2 quarantined (document_invalid=1, document_oversized=1)`. JSON gives the same
-  counts in `stats.quarantine_entries` (needs v0.3.0). The codes mean the document
-  was invalid (`document_invalid`), exceeded a writer limit (`document_oversized`)
-  or contained text the embedding service refused (`embedding_text_refused`).
+  counts in `stats.quarantine_entries` (needs v0.3.0). A change can fail validation
+  (`document_invalid`), exceed a size or row limit (`document_oversized`) or
+  contain text the embedding service still refuses after splitting
+  (`embedding_text_refused`).
   [`writer status --sources`](#status) counts entries across retained reads.
 - **Marked for deletion** means removal from the fyrr index. The source file stays in place.
 
@@ -347,7 +369,9 @@ for a source whose content and permissions together take longer than the limit.
 fyrr writer sync --directory
 ```
 
-This reads one complete snapshot from the
+With [`links_file`](identity.md#link-source-accounts-to-people) (needs v0.3.0), this refreshes account links. With SCIM, it reads only the links file.
+
+With Keycloak or a snapshot, this reads one complete snapshot from the
 [directory provider](identity.md#identitydirectory) and publishes it, without a separate
 commit. It holds the namespace lease from before the read until the publication.
 `--timeout` applies. Source IDs and every other flag of `sync` are usage errors.
@@ -472,11 +496,27 @@ fyrr writer status
 `--json` for JSON. For routine monitoring, leave out `--sources`. Only this flag
 scans the published documents and reads extra cursors and identity snapshots.
 
+In JSON, `directory.last_read_at` is the read time of the published directory
+snapshot, or `null` if unknown. A pull that finds no changes leaves it alone.
+For Keycloak and snapshot files, `directory.last_pull_at` gives the last successful
+pull on this host, even if nothing changed. This local record can disappear.
+To see it, run status as the writer user with the same `TMPDIR`.
+
 Under `sources`, look up the source ID from your configuration.
 
 - `last_read_at` and `age_ms` give the last completed content read, including one
   that found nothing. `content_read` is `completed`, `never` if no completion is
   recorded, or `unknown` if the content chain is broken or the cursor is damaged or lost.
+- `last_failure` (needs v0.3.0) shows the latest failure of a source worker.
+  It gives the error `code`, the provider's `cause` (`null` if unknown) and the
+  time `at` in UTC. Where known, `next` gives the next step.
+  `retry_at` is the next attempt that `writer serve` scheduled, in UTC. A one-off
+  `writer sync` schedules no retry, so this field is `null`.
+  A successful read of the failed kind clears the failure. A dry run or a skipped
+  read leaves it alone. Run status as the same user on the writer host with the
+  same `TMPDIR`. If it is unset, the writer keeps the record beside the reader's
+  mirror. The record is local and disposable. Without a record, `last_failure`
+  is `null` and the table omits the failure line.
 - `documents` counts published documents once each, even with multiple sections.
   A completed read with zero documents may be empty or still waiting for a commit.
   A person's access can narrow what they find.
@@ -525,6 +565,30 @@ The gate is open when `recovery` is absent. After
 `writer namespace recovery accept-backup-rights`, it is open when `accepted_at` is set and
 `pending` is empty.
 
+### Writer diagnostics
+
+**Needs v0.3.0.** To let a trusted MCP client investigate a failed sync, start
+`fyrr writer mcp` as the writer user with the same configuration and environment.
+Use the full build. The server uses stdin and stdout only. For a running Compose
+service named `writer`, use `docker compose exec -T writer fyrr writer mcp`.
+Over SSH, prefix the command with `ssh -T HOST` and run it in the Compose directory.
+
+- `config_check` counts sources, errors and warnings. Run `fyrr config check`
+  locally for details that might include private paths or identifiers.
+- `writer_status` returns the [source status](#status) and known next steps.
+  For Keycloak and snapshot files, it checks the newer of the published read
+  and the last recorded pull against the sync interval. SCIM receives changes
+  directly. A late read alone cannot prove that the writer stopped.
+  On a copy with a closed [recovery gate](#open-the-recovery-gate-of-a-copy),
+  check `recovery.pending` for the rights that still need to be read.
+- `writer_check` takes a `source` ID and runs the same credential and scope
+  check as `fyrr writer check`. It can contact the source.
+
+The tools suggest commands for you to run. They never sync or change settings.
+Only `--allow-explain` enables `writer_explain`. It takes `person` and either
+`source` with `root_id` or `url`. **Enabling it sends the access explanation
+to the AI model provider.** It can reveal that a hidden document exists.
+
 ### Explain access
 
 **Needs v0.3.0.** When a person cannot find a document, run this on the writer
@@ -547,7 +611,8 @@ For a [write API](http-write.md) document, `no_readers` means the row names
 nobody. Write the document again with `readers`.
 
 Keep the result private. It distinguishes missing documents from hidden ones.
-The command writes nothing to storage and has no HTTP or MCP endpoint. It needs
+The command writes nothing to storage. Only the [writer diagnostics](#writer-diagnostics)
+can expose it over stdio with explicit permission. HTTP never exposes it. It needs
 [both keys](identity.md#the-two-keys) and a published encrypted directory or
 membership snapshot to verify the writer's key.
 

@@ -29,6 +29,7 @@ fn on_terminal(config: &Path, args: &[&str], keys: &[(&str, &str)]) -> String {
         .env("FYRR", fyrr)
         .env("FYRR_CONFIG", config)
         .env("ARGS", args.join(" "))
+        .env("RUST_LOG", "debug")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -51,6 +52,8 @@ fn on_terminal(config: &Path, args: &[&str], keys: &[(&str, &str)]) -> String {
     let status = terminal.wait().unwrap();
     let written = String::from_utf8(written).unwrap();
     assert!(status.success(), "{status} {written:?}");
+    assert!(!written.contains("authorization_cache"), "{written:?}");
+    assert!(!written.contains("telemetry "), "{written:?}");
     written
 }
 
@@ -605,7 +608,7 @@ async fn a_commit_binds_the_hashing_key_of_a_legacy_identity() {
     visible(false);
     success(&commit, &["writer", "commit"]);
     let (published, upgraded) = directory::artifact(&commit).await;
-    assert_eq!(upgraded.schema_version, fyrr_core::SchemaVersion::new(3, 1));
+    assert_eq!(upgraded.schema_version, fyrr_core::SchemaVersion::new(3, 2));
     let mac = principal_hash(&config, "identity-hashing-key", "v1");
     assert_eq!(
         upgraded.hashing_key_mac.as_deref(),

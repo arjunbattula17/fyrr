@@ -1,5 +1,8 @@
 //! The `fyrr writer` subcommands, full build only.
 
+mod connect;
+pub use connect::Connect;
+
 use crate::{Result, WriterError};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -22,6 +25,14 @@ use crate::sync::{self, SyncOptions};
 /// Writing and administration commands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum WriterCommand {
+    /// Serve read-only operator diagnostics over MCP on stdin and stdout.
+    Mcp {
+        /// Send access explanations, including document existence, to the AI model provider.
+        #[arg(long)]
+        allow_explain: bool,
+    },
+    /// Sign in to OneDrive, choose a folder and print a source without indexing.
+    Connect(Connect),
     /// Check one source's credentials and scope without syncing or writing.
     Check { source: String },
     /// Sync all configured sources, or the named ones, into prepared envelopes.
@@ -94,7 +105,7 @@ pub enum WriterCommand {
     /// Counts are relative to the printed, pinned content_sequence and exact in
     /// a quiescent namespace. Concurrent commits and arrivals can overcount pending work.
     Status {
-        /// Include per-source content, quarantine and account counts. Reads additional storage.
+        /// Include the last failure and content, quarantine and account counts per source. Reads additional storage.
         #[arg(long)]
         sources: bool,
         /// Print JSON even on a terminal.
@@ -103,6 +114,8 @@ pub enum WriterCommand {
     },
     /// Explain one person's access at the served publication. Requires the writer's encryption key.
     Explain(Explain),
+    /// List active source accounts with no matching person. Requires a terminal.
+    UnlinkedAccounts,
     /// Publish a retained version of a write API namespace again.
     Restore {
         /// Retained publication ID to restore through a new fenced Lance commit.
@@ -273,10 +286,19 @@ fn parse_kind(text: &str) -> Result<SyncKind, String> {
         .ok_or_else(|| "expected content, permissions, members or reconcile".to_owned())
 }
 
+mod diagnostics;
+
 /// Runs a writer command; `config` is the configuration file path.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
+pub fn run(
+    command: &WriterCommand,
+    path: &Path,
+    issues: fn(&LoadedConfig) -> Vec<Issue>,
+) -> ExitCode {
     match command {
+        WriterCommand::Mcp { allow_explain } => {
+            return diagnostics::run(path, *allow_explain, issues);
+        }
         WriterCommand::Providers => return providers(),
         WriterCommand::Worker(job) => return worker(job, path),
         _ => {}
@@ -290,7 +312,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     // and explain read the policy of the head they inspect.
     let existing = !matches!(
         command,
-        WriterCommand::Check { .. }
+        WriterCommand::Connect(_)
+            | WriterCommand::Check { .. }
             | WriterCommand::Namespace { .. }
             | WriterCommand::Sync {
                 directory: false,
@@ -306,9 +329,10 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
         let config = &loaded.config;
         let left_out = keys_left_out(command, config);
         match command {
-            WriterCommand::Providers | WriterCommand::Worker(_) => {
+            WriterCommand::Mcp { .. } | WriterCommand::Providers | WriterCommand::Worker(_) => {
                 unreachable!("handled before config")
             }
+            WriterCommand::Connect(args) => runtime.block_on(args.run(config)),
             WriterCommand::Check { source } => crate::check::run(config, path, source),
             WriterCommand::Sync {
                 sources,
@@ -486,6 +510,28 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     report.to_string()
                 })
             }),
+            WriterCommand::UnlinkedAccounts => {
+                if !std::io::stdout().is_terminal() {
+                    eprintln!("error: writer unlinked-accounts requires a terminal");
+                    return ExitCode::from(exit::FAILURE);
+                }
+                runtime_command(runtime, async {
+                    let head = fyrr_storage::optional_head(config)
+                        .await?
+                        .ok_or(WriterError::NamespaceUnavailable)?;
+                    let identity = crate::io::identity(config, &head).await?;
+                    let mut rows = Vec::new();
+                    crate::membership::grants::unlinked_counts(
+                        config,
+                        &identity,
+                        |source, account| {
+                            rows.push(serde_json::json!({"source": source, "account": account}));
+                        },
+                    )
+                    .await?;
+                    Ok(serde_json::Value::Array(rows))
+                })
+            }
             WriterCommand::Explain(args) => {
                 runtime_command(runtime, crate::membership::explain::run(config, args))
             }
@@ -688,6 +734,18 @@ fn status_table(report: &serde_json::Value) -> String {
                 "{id:<width$}  {at:<20}  {age:>9}  {:>5}  {accounts:>8}  {skipped}{gap}",
                 row["documents"].to_string()
             );
+            let failure = &row["last_failure"];
+            if let Some(code) = failure["code"].as_str() {
+                let cause = failure["cause"]
+                    .as_str()
+                    .map_or_else(String::new, |c| format!(" ({c})"));
+                let at = failure["at"].as_str().unwrap_or_default();
+                let retry = failure["retry_at"].as_str().unwrap_or("not scheduled");
+                let _ = writeln!(
+                    table,
+                    "  {id} failed at {at}: {code}{cause}, retry: {retry}"
+                );
+            }
             if let Some(count) = row["without_text"].as_u64() {
                 let _ = writeln!(table, "  {id} content: {count} without text");
             }

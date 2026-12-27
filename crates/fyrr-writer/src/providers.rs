@@ -321,6 +321,12 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
         ) {
+            if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
+                issues.push(Issue::error(
+                    at("scope.channel_id"),
+                    "required with permissions = \"sync\"",
+                ));
+            }
             let app = source.settings.contains_key("app");
             if app == source.settings.contains_key("access_token") {
                 issues.push(Issue::error(
@@ -346,6 +352,26 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 issues.push(Issue::error(
                     at("settings.api_endpoint"),
                     "use the default Graph endpoint with app",
+                ));
+            }
+        }
+        if source.provider == "confluence"
+            && let Some(names) = source.scope.get("space_names").and_then(Value::as_array)
+        {
+            let spaces = source.scope.get("spaces").and_then(Value::as_array);
+            let mut seen = std::collections::BTreeSet::new();
+            if names.iter().any(|entry| {
+                let id = &entry["id"];
+                !id.as_i64().is_some_and(|n| n > 0 && seen.insert(n))
+                    || !spaces.is_some_and(|ids| ids.contains(id))
+                    || entry["name"].as_str().is_none_or(|name| {
+                        name.trim().is_empty()
+                            || name.len() > fyrr_core::limits::mcp::MAX_ATTRIBUTE_FILTER_VALUE_BYTES
+                    })
+            }) {
+                issues.push(Issue::error(
+                    at("scope.space_names"),
+                    "expected one name per selected space ID",
                 ));
             }
         }

@@ -11,7 +11,14 @@ from xml.etree import ElementTree as ET
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import TALK, check_quarantine, only_quarantined, scan, talk_sections
+from file_scans import (
+    TALK,
+    check_blank_retry,
+    check_quarantine,
+    only_quarantined,
+    scan,
+    talk_sections,
+)
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -150,6 +157,19 @@ def _dav():
             return result.documents[-1]["body"] if result.documents else None
 
         yield run, calls, listing, download, settings, views
+
+
+def test_repeated_blank_confirmation(dav):
+    _, _, listing, download, settings, _ = dav
+    listing["entries"] = response(BASE, 1, (2, 0)) + FILE + response(BASE + "last.txt", 3)
+    known = {}
+    check_blank_retry(
+        lambda **kw: scan("nextcloud", settings, {"folder": FOLDER}, known, **kw),
+        known,
+        lambda: download.update(status=200, body=b" " * len(BODY)),
+        lambda: download.update(status=423),
+        lambda: download.update(body=b"y" * len(BODY)),
+    )
 
 
 def test_direct_files_and_rename(dav):

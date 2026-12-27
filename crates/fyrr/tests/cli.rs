@@ -685,7 +685,32 @@ mod providers {
     fn config_check_validates_sources_against_their_providers() {
         let sandbox = Sandbox::new("cli-provider-config");
         let fixture = sandbox.input("docs.json", "{}");
+        let confluence = |names: &str| {
+            (
+                format!(
+                    r#"
+[[sources]]
+id = "wiki"
+type = "confluence"
+permissions = "fixed"
+readers = ["grp:x"]
+[sources.settings]
+site_url = "https://example.atlassian.net"
+cloud_id = "11111111-1111-4111-8111-111111111111"
+api_token = {{ env = "KEY" }}
+[sources.scope]
+spaces = [42]
+space_names = [{names}]
+"#
+                ),
+                "sources[0].scope.space_names",
+                "expected one name per selected space ID",
+            )
+        };
         for (extra, path, message) in [
+            confluence("{id=42,name=' '}"),
+            confluence("{id=42,name='A'}, {id=42,name='B'}"),
+            confluence("{id=43,name='A'}"),
             (
                 "\n[[sources]]\nid = \"x\"\ntype = \"no-such-provider\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n".to_owned(),
                 "sources[0].type",
@@ -730,6 +755,19 @@ mod providers {
                 "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nshared_with_me = true\n".to_owned(),
                 "sources[0].scope.shared_with_me",
                 "works only with permissions = \"fixed\"",
+            ),
+            (
+                r#"
+[[sources]]
+id = "x"
+type = "teams"
+permissions = "sync"
+intervals.permissions = "30m"
+settings.access_token = { env = "KEY" }
+scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
+"#.to_owned(),
+                "sources[0].scope.channel_id",
+                "required with permissions = \"sync\"",
             ),
         ] {
             let path_file = sandbox.input("fyrr.toml", &config_with(&extra));

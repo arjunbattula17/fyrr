@@ -169,10 +169,7 @@ too after you check e-mail confirmation and set `settings.corporate_domains`
 | --- | --- |
 | Over stdio, one person per process | Use the person's verified company e-mail as [`stdio_user`](../identity.md#one-person-over-stdio) for automatic matching. Otherwise add the account to `identity.stdio_readers` |
 | With an API key | Add the account to the `readers` of the [key](../identity.md#identityapi_keys) |
-| By signing in (OIDC) | Accounts without an automatic match need a link in a [directory snapshot](../identity.md#build-a-directory-snapshot) |
-
-Keycloak and SCIM provide no such links. Behind one of them, use `fixed` for the
-sources that need a link.
+| By signing in (OIDC) | Use a [directory snapshot](../identity.md#build-a-directory-snapshot) or an [account links file](../identity.md#link-source-accounts-to-people) with Keycloak, SCIM or a snapshot (file needs v0.3.0) |
 
 **A source of [public pages](#where-the-rights-come-from) has one account for everybody,**
 and a directory snapshot can link it to one person only. For people who sign in, use `fixed`
@@ -191,7 +188,7 @@ After a change of the configuration, restart a running `fyrr writer serve`, then
 | --- | --- | --- |
 | A document is new | Nobody reads it until a permissions run confirms who may | The same |
 | A document has changed | Its readers get the new version with the next commit | Nobody reads it until a permissions run confirms who may read the new version |
-| A document goes into [quarantine](../architecture.md#terms) | Its readers keep the last good version. A Jira issue whose comment restrictions changed or a [Slack conversation](slack.md#documents) missing a published message leaves the index | After the next permissions run, nobody reads it until it is repaired and confirmed again |
+| A document goes into [quarantine](../architecture.md#terms) | Its readers keep the last good version. A Jira issue whose comment restrictions changed or a [Slack conversation](slack.md#documents) missing a published message leaves the index | A [Teams thread](teams.md#documents) leaves the index at the next commit. For other connectors, the next permissions run blocks access until the document is repaired and confirmed again |
 
 `fyrr writer sync` reads both, and the `fyrr writer commit` after it publishes both, one
 after the other.

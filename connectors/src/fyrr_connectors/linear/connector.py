@@ -1,6 +1,7 @@
 """Read each selected team's active issues through Linear's GraphQL API."""
 
 import hashlib
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -10,13 +11,14 @@ from typing import Self
 
 from .. import _http
 from .._delegated import DelegatedSnapshot
+from .._filters import attributes, name
 from .._http import entries
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import client
 from ..arrow import Upsert, document_changes
 from ..connector import ContentBatch, ListingBatch, PermissionBatch, PrincipalBatch
-from .config import KEY, UUID, Scope, Settings
+from .config import KEY, UUID, Profile, Scope, Settings
 
 # Linear multiplies the cost of the nested connection by 50 issues. Keep
 # the newest 30 comments (including replies) within one GraphQL request.
@@ -27,6 +29,9 @@ query TeamIssues($team: String!, $after: String, $first: Int!) {
     issues(first: $first, after: $after, includeArchived: false, includeSubTeams: false) {
       nodes {
         id identifier title description url updatedAt
+        creator { id displayName }
+        assignee { id displayName }
+        priority priorityLabel
         team { id }
         project { name }
         state { name }
@@ -118,15 +123,21 @@ def _comments(connection, issue: str) -> Iterator[str]:
 @dataclass(frozen=True)
 class _Issue(Document):
     binding: str
+    known: str | None
+    proof: tuple[str | None, str | None, float | None]
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         change = super().upsert(readers, limit)
-        if not self.binding:
-            return change
-        return replace(change, source_revision=self.binding + change.source_revision)
+        revision = self.binding + change.source_revision
+        # Prove identities and priority, never mutable display names. Older
+        # issues acquire these fields on their next edit.
+        if self.known != revision:
+            data = json.dumps([change.source_revision, self.proof])
+            revision = self.binding + hashlib.sha256(data.encode()).hexdigest()
+        return replace(change, source_revision=revision)
 
 
-def _issue(node, team: str, binding: str) -> Document:
+def _issue(node, team: str, binding: str, known: dict[str, str]) -> _Issue:
     if _field(node.get("team"), "id") != team:
         raise ValueError("linear_issue_team_mismatch")
     identity, url = _field(node, "id"), _field(node, "url")
@@ -144,6 +155,18 @@ def _issue(node, team: str, binding: str) -> Document:
     parts.extend(_comments(node.get("comments"), identity))
     return _Issue(
         binding=binding,
+        known=known.get(f"linear:issue:{identity}"),
+        proof=(
+            _field(node["creator"], "id") if node.get("creator") is not None else None,
+            _field(node["assignee"], "id") if node.get("assignee") is not None else None,
+            node.get("priority"),
+        ),
+        author=name(node.get("creator"), "displayName"),
+        attributes=attributes(
+            type="issue",
+            priority=name(node, "priorityLabel"),
+            assignee=name(node.get("assignee"), "displayName"),
+        ),
         root_id=f"linear:issue:{identity}",
         source_type="linear-issue",
         source_uri=url,
@@ -239,9 +262,11 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         return found
 
     def _delegate(self, profile: Principal) -> Self:
-        delegate = super()._delegate(profile)
+        assert isinstance(profile, Profile)
+        delegate = super()._delegate(replace(profile, linear_user_id=None))  # type: ignore[type-var]
         delegate._resolved = self._resolved
         delegate._personal = True
+        delegate._known = self._known
         return delegate
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
@@ -334,6 +359,11 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
 
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
+        linked = {
+            p.linear_user_id or p.user_id: self._reader(p).removeprefix("usr:")
+            for p in settings.profiles
+            if p.linear_user_id or UUID.fullmatch(p.user_id)
+        }
         with client(settings.api_endpoint, {"Authorization": settings.api_key.reveal()}) as api:
             resolved = self._teams(api)
             stamps = {key: hashlib.sha256(key.encode()).hexdigest() for key in resolved}
@@ -365,7 +395,12 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
                         case _:
                             raise ValueError("linear_page_invalid")
                     for node in nodes:
-                        yield _issue(node, team, binding)
+                        issue = _issue(node, team, binding, getattr(self, "_known", {}))
+                        yield replace(
+                            issue,
+                            author_account=linked.get(issue.proof[0] or ""),
+                            assignee_account=linked.get(issue.proof[1] or ""),
+                        )
                     if after is None:
                         break
                     seen.add(after)

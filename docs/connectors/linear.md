@@ -71,6 +71,11 @@ edited and deleted comments even when the issue's `updated_at` stays the same.
 | `status` | The name of the issue's state |
 | `updated_at` | When the issue last changed |
 
+**[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Use the creator's display name in `authors`. Filter by the assignee's display
+name (`assignee`), the priority label (`priority`) or `type` set to `issue`.
+Renaming the creator or assignee alone leaves the indexed name unchanged until
+the next issue edit. Access checks use their account IDs.
+
 ## Limits
 
 One request reads up to 50 issues. To stay within Linear's query limit, fyrr reads
@@ -100,5 +105,13 @@ api_key = { env = "FYRR_LINEAR_ALICE" }
 ```
 
 [Connect](access.md#connect-accounts-to-people) `usr:profile:linear-eng:alice` to Alice.
+For [`me`](../mcp-tools.md#find-your-own-documents-needs-v030) (needs v0.3.0),
+add `linear_user_id = "11111111-2222-4333-8444-555555555555"` to her profile,
+using the Linear user UUID of the person who owns that API key. Keep `user_id`
+and its account link unchanged. If `user_id` is already the Linear UUID,
+you can omit `linear_user_id`. Set the mapping before indexing issues.
+An existing issue picks it up on its next edit. Corrections to `linear_user_id`
+also take effect on the next issue edit.
+
 She needs access to every team of the source: one team that she cannot open costs her all
 of them. Use one source for each group of teams with the same members.

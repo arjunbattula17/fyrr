@@ -40,7 +40,7 @@ pub use recall::*;
 pub use search::*;
 
 /// The MCP tool schema version, reported in tool `_meta` and every response.
-pub const MCP_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 2);
+pub const MCP_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 3);
 
 /// `tools/list` must stay within this many bytes of compact JSON. The five
 /// array operators of `filter` took it from 16 KiB to 17 KiB, the `aggregate`
@@ -304,9 +304,10 @@ fn aggregate_description() -> String {
 
 fn list_filters_description() -> String {
     format!(
-        "List the project IDs, source types and authors the caller may read, at most \
-         {LIST_FILTERS_MAX_VALUES} each, with readable document counts. An empty list is not an \
-         error; status too_many means more than {LIST_FILTERS_MAX_VALUES} values. \
+        "List projects, source types, authors and connector attributes with readable document \
+         counts. Shows the first {MAX_ATTRIBUTE_FILTERS} readable keys in byte order \
+         (attributes_truncated if more). Each list, including each key, has at most \
+         {LIST_FILTERS_MAX_VALUES} values. With more, status is too_many and the list is empty. \
          {DATA_NOT_INSTRUCTIONS}"
     )
 }
@@ -323,6 +324,10 @@ fn tool_schema<T: JsonSchema>(serialize: bool) -> Value {
     let mut value = schema.to_value();
     compact_tool_schema(&mut value);
     strip_numeric_formats(&mut value);
+    // Share the repeated lists, including each connector attribute's values.
+    if T::schema_name() == "ListFiltersOutput" {
+        value["$defs"]["FilterValues"] = value["properties"]["projects"].clone();
+    }
     reference_definitions(&mut value);
     value
 }
@@ -699,6 +704,53 @@ fn tool(
         }
     }
     json!({"name":name,"description":description,"inputSchema":input,"outputSchema":output,"annotations":{"title":title,"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"_meta":{META_SCHEMA_VERSION_KEY:MCP_CONTRACT_VERSION.to_string()}})
+}
+
+/// The separate operator catalog. The reader never registers these tools.
+pub fn writer_tools(allow_explain: bool) -> Value {
+    let tool = |name: &str, description: &str, keys: &[&str], required: &[&str]| {
+        let properties: serde_json::Map<_, _> = keys
+            .iter()
+            .map(|k| (k.to_string(), json!({"type":"string","minLength":1})))
+            .collect();
+        json!({"name":name,"description":description,
+            "annotations":{"readOnlyHint":true,"destructiveHint":false},
+            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+    };
+    let mut tools = vec![
+        tool(
+            "config_check",
+            "Validate the writer configuration, installed providers and secret references.",
+            &[],
+            &[],
+        ),
+        tool(
+            "writer_status",
+            "Show source reads, last failures, publication and directory status.",
+            &[],
+            &[],
+        ),
+        tool(
+            "writer_check",
+            "Test one configured source's credentials and scope without syncing.",
+            &["source"],
+            &["source"],
+        ),
+    ];
+    if allow_explain {
+        let mut explain = tool(
+            "writer_explain",
+            "Explain access for the named person. Supply source and root_id together or one exact URL.",
+            &["person", "source", "root_id", "url"],
+            &["person"],
+        );
+        explain["inputSchema"]["oneOf"] = json!([
+            {"required":["source","root_id"],"not":{"required":["url"]}},
+            {"required":["url"],"not":{"anyOf":[{"required":["source"]},{"required":["root_id"]}]}}
+        ]);
+        tools.push(explain);
+    }
+    json!({"tools":tools})
 }
 
 /// The tools/list result, preserving contract order and annotation bytes.

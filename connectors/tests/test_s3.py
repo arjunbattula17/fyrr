@@ -294,7 +294,29 @@ def test_mixed_files(s3):
         lambda: replies.update({GET: (412, b"", {})}),
     )
     replies[GET] = (403, b"<Error><Code>AccessDenied</Code></Error>", {})
-    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    first, _, failed, _ = run()["changes"]
+    assert failed["sections"] == [{"text": "\0"}]
+    replies[after] = replies[GET]
+    for full, blank in ((True, b" " * len(BODY)), (False, b" "), (False, b"")):
+        known = {first["root_id"]: first["source_revision"]}
+        resized = page.replace(f"<Size>{len(BODY)}", f"<Size>{len(blank)}", 1)
+        replies[LIST] = (200, resized.encode(), {})
+        replies[before] = (200, blank, good[2])
+        batches = list(_fixed(settings, known, full=full).content(None))
+        *others, removed = [row for batch in batches for row in batch.changes.to_pylist()]
+        assert removed["op"] == "delete" and removed["root_id"] == first["root_id"]
+        assert len(others) == 3 and all(row["sections"][0]["text"] == "\0" for row in others)
+        calls.clear()
+        [again] = _fixed(settings, {}).content(batches[-1].cursor)
+        assert again.changes.to_pylist() == others
+        assert sum(path == before for path, _ in calls) == 1
+    replies[before] = replies[GET]
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
+    replies[after] = good
+    calls.clear()
+    run()
+    assert [path for path, _ in calls] == [LIST, GET, after]
     for body in (b"", b"<Error><Code>InvalidAccessKeyId</Code></Error>"):
         replies[GET] = (403, body, {})
         with pytest.raises(ValueError, match="http_failure"):
@@ -491,6 +513,12 @@ def test_reader_revisions(s3, monkeypatch):
     assert len(batch.documents) == 2
     assert sum(path in (LIST, NEXT) for path, _ in calls) == 12
     assert len(calls) == 12 + 8  # Two passes, only the two profiles download.
+    with monkeypatch.context() as patch:
+        patch.setitem(source, "related_cursors", ["verify-all-files"])
+        for account in (primary, "alice", "bob"):
+            patch.setitem(replies, (account, GET), (401, b"", {}))
+        with pytest.raises(ValueError, match="http_failure"):
+            next(scan("new").permissions(None))
     replies["alice", GET] = (403, b"", {})
     assert all(
         grant.readers == ("usr:profile:docs:bob",)

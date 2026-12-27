@@ -117,7 +117,7 @@ supports `fixed`.
 | [Google Cloud Storage](gcs.md) | `gcs` | Files under one bucket prefix | Profiles | Simulated |
 | [Google Drive](google-drive.md) | `google-drive` | Docs, Sheets, Slides and uploaded files | Imported | Simulated |
 | [JSON Lines](jsonl.md) (needs v0.3.0) | `jsonl` | One file of exported documents | Fixed readers only | Local file tests |
-| [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Linux accounts you list | Daily |
+| [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Local accounts you list | Daily |
 | [Nextcloud](nextcloud.md) | `nextcloud` | Files in a folder or tree | Profiles | Daily |
 | [OneDrive](onedrive.md) | `onedrive` | Files in a folder or tree | Profiles | Simulated |
 | [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
@@ -168,7 +168,7 @@ supports `fixed`.
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
-| [Microsoft Teams](teams.md) | `teams` | Posts and replies in one channel | Profiles | Simulated |
+| [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
 | [Outlook](outlook.md) | `outlook` | Messages in one mail folder | Profiles | Simulated |
 | [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
 | [Slack](slack.md) | `slack` | Conversations and threads in public and private channels | Imported | Simulated |

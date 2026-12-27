@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fyrr HTTP API",
-    "version": "4.2",
-    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The query and fetch bodies follow MCP contract 4.2."
+    "version": "4.3",
+    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The query and fetch bodies follow MCP contract 4.3."
   },
   "tags": [
     {
@@ -739,6 +739,17 @@
             "minItems": 1,
             "maxItems": 64
           },
+          "me": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountRole"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Match your linked account as author or assignee. Requires a person with a linked account."
+          },
           "updated_after": {
             "anyOf": [
               {
@@ -1013,6 +1024,14 @@
           "asc",
           "desc"
         ]
+      },
+      "AccountRole": {
+        "type": "string",
+        "enum": [
+          "author",
+          "assignee"
+        ],
+        "description": "Which account on the document must belong to the caller."
       },
       "McpTime": {
         "type": "string",

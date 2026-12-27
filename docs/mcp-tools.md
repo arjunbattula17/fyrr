@@ -6,8 +6,8 @@
 >   `list_filters` and `aggregate`. This page is their reference.
 > - Every tool returns only what the caller may read. A document that the caller may not
 >   read looks like one that does not exist.
-> - ChatGPT needs [another setting](#chatgpt-connectors), with a `search` and a `fetch` of
->   its own shape.
+> - [ChatGPT connectors](#chatgpt-connectors) use their own `search` and `fetch`.
+>   One HTTP reader can serve both formats (needs v0.3.0).
 > - To add fyrr to an agent, start with [Connect an agent](connect.md).
 
 | You want to | Go to |
@@ -16,13 +16,13 @@
 | Narrow a search by project, date or attribute | [Filters](#filters) |
 | List documents in an order, or visit all of them | [Ordering a listing](#ordering-a-listing), [Paging and scanning](#paging-and-scanning) |
 | Read a document, or more text around a hit | [`fetch`](#fetch) |
-| See which projects, authors and source types exist | [`list_filters`](#list_filters) |
+| See which projects, authors, source types and connector attributes exist | [`list_filters`](#list_filters) |
 | Count documents | [`aggregate`](#aggregate) |
 | Choose the reply format, or tell the agent when to search | [Reply formats](#reply-formats), [Instructions for the agent](#instructions-for-the-agent) |
 | Understand an error | [Errors](#errors) |
 | Write a client | [Transport](#transport), [Response metadata](#response-metadata), [Concurrency, deadlines and cancellation](#concurrency-deadlines-and-cancellation), [Schemas and example files](#schemas-and-example-files) |
 
-The tools follow the MCP contract version (currently `4.2`). Every tool definition carries
+The tools follow the MCP contract version (currently `4.3`). Every tool definition carries
 it in `_meta["fyrr/schema_version"]`, and every successful response in the default format
 carries it in `metadata.schema_version`.
 
@@ -55,7 +55,7 @@ The answer lists the best documents first. This one is shortened:
       }
     }
   ],
-  "metadata": {"schema_version": "4.2", "publication_id": "pub-000042", "degraded": []}
+  "metadata": {"schema_version": "4.3", "publication_id": "pub-000042", "degraded": []}
 }
 ```
 
@@ -84,7 +84,7 @@ The answer holds the text of the document in `records`, again shortened:
     }
   ],
   "next_cursor": null,
-  "metadata": {"schema_version": "4.2", "publication_id": "pub-000042", "degraded": []}
+  "metadata": {"schema_version": "4.3", "publication_id": "pub-000042", "degraded": []}
 }
 ```
 
@@ -120,6 +120,7 @@ only orders the results of one search. An empty result is not an error.
 | `text_hits` | 0 to the effective `limit`: only this many top hits carry text. See [How much text](#how-much-text). |
 | `sources`, `source_types` | Exact-match filters, 1–64 values of 1–512 UTF-8 bytes each. |
 | `projects`, `authors` | Exact-match filters, 1–64 values of 1–1024 UTF-8 bytes each. |
+| `me` | [Your linked account](#find-your-own-documents-needs-v030) as `author` or `assignee` (needs v0.3.0). |
 | `updated_after`, `updated_before` | RFC 3339 instants of a four-digit year in UTC. Both bounds are exclusive, and `updated_after` must be the earlier one. |
 | `attributes` | 1–16 connector labels as `{ key, values }`, with 1–64 values of 1–384 UTF-8 bytes each. A key has 1–128 lowercase letters, digits, `.`, `_` or `-`, and a hit matches one value of every key. |
 | `exclude` | 1–100 `{ source_id, root_id }` pairs to leave out. |
@@ -140,6 +141,55 @@ value that does not exist matches nothing and is not an error. Ask
 **Documents written over the [write API](http-write.md)** have no author, project, date or
 connector labels. So `projects`, `authors`, `updated_after`, `updated_before` and `attributes`
 find none of them. Use `filter` with your own [attributes](tuning.md#namespaceattributes).
+
+### Find your own documents (needs v0.3.0)
+
+List your assignments, newest first, or search what you wrote.
+
+```json
+{"me":"assignee","order":"updated_at","limit":10}
+```
+
+```json
+{"me":"author","query":"release date"}
+```
+
+`me` matches your [linked source accounts](identity.md#link-source-accounts-to-people)
+within the documents you can already read. It never compares display names.
+Use `sources` to limit the accounts to consider. If you have no linked account
+in that selection, or use an API key, you get `invalid_argument` explaining
+that a person with a linked account is required. The answer lists no sources.
+A linked account with no matching documents gets an empty list.
+
+- Jira, GitHub and [Linear](connectors/linear.md#synchronized-access) support
+  authors and assignees. Any one of several assignees can match.
+- GitLab, Confluence, Google Drive, Notion and Slack support authors.
+  A GitHub commit needs a linked GitHub user. A Slack conversation needs
+  one human author. A missing account ID never matches.
+- Use synchronized permissions and members. After an upgrade, each existing
+  document joins `me` on its next edit. Even `writer sync --full` skips
+  unchanged documents, so results can be incomplete or empty until then.
+  Changing a directory link needs no content sync.
+
+### Shared connector attributes (needs v0.3.0)
+
+To list high-priority issues assigned to Ada, ask `search` for
+
+```json
+{"order":"updated_at","attributes":[{"key":"assignee","values":["Ada"]},{"key":"priority","values":["High"]}]}
+```
+
+| Key | Values |
+| --- | --- |
+| `assignee` | Jira and Linear display names or GitHub logins. Any assignee can match. Unassigned issues omit the key. |
+| `priority` | The priority name in Jira or Linear. |
+| `type` | Jira issue type, Linear `issue`, GitHub issue type (default `issue`) or `pull request`. |
+| `project_name` | Confluence space name or key, GitLab project name or single-project path, or Zulip channel name. Use `projects` for the numeric ID except for GitLab groups. |
+| `project_id` | Numeric GitLab project ID for a group source. The path still works in `projects`. |
+
+Names match exactly. Two people with the same display name both match. Use
+`sources` to narrow the search. New fields appear on new or edited documents.
+A space or channel rename alone leaves the indexed name unchanged until the next edit.
 
 ### Newest first
 
@@ -558,8 +608,8 @@ are signed with the identity hashing key (HMAC-SHA256).
 
 ## `list_filters`
 
-Lists the values that you can pass to `projects`, `source_types` and `authors`, each with
-the number of documents the caller may read.
+Lists the values that you can pass to `projects`, `source_types`, `authors` and
+`attributes` (attributes need v0.3.0). Each count includes only documents the caller may read.
 
 | Argument | Meaning |
 | --- | --- |
@@ -569,13 +619,18 @@ the number of documents the caller may read.
 {
   "projects": {"status": "values", "values": [{"value": "ENG", "count": 412}]},
   "source_types": {"status": "values", "values": []},
-  "authors": {"status": "too_many", "values": []}
+  "authors": {"status": "too_many", "values": []},
+  "attributes": {"priority": {"status": "values", "values": [{"value": "High", "count": 3}]}}
 }
 ```
 
 - Each list holds at most 64 values, sorted by their bytes. With more, `status` is
   `too_many` and the list is empty.
-- Documents without a value are not counted.
+- `attributes` lists the first 16 keys in byte order. If there are more,
+  `attributes_truncated` is true. The 64-value limit applies separately to each key.
+- The list skips attribute values above the 384-byte UTF-8 limit for `search`
+  before counting keys or values. It never shortens them.
+- Each document counts once per distinct value. Missing values do not count.
 - If the caller can read more than `reader.filter_count_max_rows` rows, the answer is
   `scan_limit_exceeded` and holds no counts. fyrr counts rows here before it joins the
   records of a document. This tool has no filter to narrow, so raise the setting.
@@ -694,9 +749,11 @@ Do not send a JSON object that names a member twice. fyrr answers it like this:
 ## ChatGPT connectors
 
 ChatGPT's connectors (deep research, company knowledge and MCP tools of the Responses API)
-call a `search` that takes only `query` and a `fetch` that takes only `id`. Set
-[`reader.mcp_format = "chatgpt"`](reader-writer.md#reader) to serve these two tools, and
-no others. [Connect an agent](connect.md#chatgpt) shows the setup.
+call a `search` that takes only `query` and a `fetch` that takes only `id`. A `structured`
+or `compact` HTTP reader serves these two tools at `/mcp/chatgpt` (needs v0.3.0).
+For a dedicated reader over HTTP or stdio, set
+[`reader.mcp_format = "chatgpt"`](reader-writer.md#reader).
+[Connect an agent](connect.md#chatgpt) shows both setups.
 
 They work over stdio and Streamable HTTP, with the same authentication and permissions.
 Each reply carries `structuredContent` and the same JSON in `content[0].text`, but no

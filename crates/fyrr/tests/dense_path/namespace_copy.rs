@@ -722,6 +722,14 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
         assert_eq!(fetch(to, "allowed", "0.txt").as_array().unwrap().len(), 1);
     };
     closed(&to);
+    let mut server = super::mcp::Mcp::spawn(
+        super::hosts::worker_command(&to).args(["writer", "mcp"]),
+        None,
+    );
+    let report = super::mcp::body(server.call("writer_status", json!({})));
+    assert_eq!(report["recovery"], status(&to)["recovery"]);
+    assert!(report["next"].as_str().unwrap().contains("pending"));
+    server.finish(false);
     // A commit and maintenance in new processes keep the gate and what it
     // carried.
     success(&to, &["writer", "commit"]);
@@ -2008,9 +2016,28 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
     succeeds(&pulling, &["writer", "sync", "--directory"]);
     let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
     assert_eq!(gate["cleared"], json!([]), "{gate}");
+    let mut server = super::mcp::Mcp::spawn(
+        super::hosts::worker_command(&to)
+            .args(["writer", "mcp"])
+            .env(alice.variable, &alice.secret)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
+            .env("OP_TOKEN", OP_TOKEN),
+        None,
+    );
+    let status = super::mcp::body(server.call("writer_status", json!({})));
+    let confirm = "fyrr writer namespace recovery confirm --directory";
+    let next = status["next"].as_str().unwrap();
+    assert!(
+        next.split_once(confirm)
+            .is_some_and(|(before, _)| before.contains("SCIM")),
+        "{next}"
+    );
 
     let confirmed = succeeds(&to, &CONFIRM);
     assert_eq!(confirmed["recovering"], true, "{confirmed}");
+    let status = super::mcp::body(server.call("writer_status", json!({})));
+    assert!(!status["next"].as_str().unwrap().contains(confirm));
+    server.finish(false);
     assert_eq!(served(&to).0["recovering"], true);
     let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
     assert_eq!(gate["cleared"], json!(["directory"]), "{gate}");
@@ -2106,13 +2133,79 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
             .await["totalResults"]
             .clone()
     };
-    let service = Service::spawn(&config, &root, &address).await;
-    for email in ["kept@example.test", "gone@example.test"] {
+    let links = root.join("links.json");
+    let refused_account = json!([
+        {"source":"incremental","account":"u","person":"kept@example.test"},
+        {"source":"incremental","account":"u","person":"gone@example.test"}
+    ])
+    .to_string();
+    let with_links = |path: &Path| {
+        edited(
+            path,
+            &[(scim, &format!("{scim}links_file='{}'\n", links.display()))],
+        )
+    };
+    let first = async |config: &Path, service: &Service| {
         service
-            .request(Method::POST, "/scim/v2/Users", user(email), None, 201)
+            .request(
+                Method::POST,
+                "/scim/v2/Users",
+                user("kept@example.test"),
+                None,
+                503,
+            )
             .await;
-    }
+        assert_eq!(users(service).await, 0);
+        std::fs::write(&links, &refused_account).unwrap();
+        service
+            .request(
+                Method::POST,
+                "/scim/v2/Users",
+                user("kept@example.test"),
+                None,
+                201,
+            )
+            .await;
+        assert_eq!(super::directory::published(config).await.links.len(), 2);
+    };
+    with_links(&config);
+    // Let the timer publish links before the first provisioning change.
+    // That change must read the file again, even with a snapshot in place.
+    use std::time::Duration;
+    std::fs::write(
+        &links,
+        r#"[{"source":"incremental","account":"other","person":"kept@example.test"}]"#,
+    )
+    .unwrap();
+    let service = Service::spawn(&config, &root, &address).await;
+    wait_until(
+        "the first SCIM links refresh",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            (served(&config).1["directory"] == true)
+                .then_some(())
+                .ok_or(())
+        },
+    );
+    let snapshot = super::directory::published(&config).await;
+    assert!(snapshot.state.is_none());
+    assert_eq!(snapshot.links.len(), 1);
+    std::fs::remove_file(&links).unwrap();
+    first(&config, &service).await;
+    // Later changes keep the provisioned links until the next refresh.
+    std::fs::remove_file(&links).unwrap();
+    service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("gone@example.test"),
+            None,
+            201,
+        )
+        .await;
     assert_eq!(users(&service).await, 2);
+    assert_eq!(super::directory::published(&config).await.links.len(), 2);
     drop(service);
 
     let to = elsewhere(&config, "scim-confirmed", None);
@@ -2136,20 +2229,53 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
     // The copy's SCIM API starts empty; the provider provisions again the
     // user it still has, which keeps the gate closed.
     let service = Service::spawn(&to, &root, &address).await;
-    assert_eq!(users(&service).await, 0);
+    first(&to, &service).await;
+    assert_eq!(users(&service).await, 1);
+    // A group push while the file refresh reads the old snapshot must
+    // survive, and the same refresh must finish with the new links.
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
+    let (gate, hook) = RequestGate::new(|request, _, after| {
+        after && request.starts_with("GET ") && request.contains("/directory/")
+    });
+    let (proxy, _guard) = proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Default::default(),
+        hook,
+    );
+    let gate = gate;
+    std::fs::write(&links, "[]").unwrap();
+    let refresh = super::hosts::host_command(&proxied(&to, &proxy))
+        .env(carol.variable, &carol.secret)
+        .env("SCIM_TOKEN", SCIM_TOKEN)
+        .env("OP_TOKEN", OP_TOKEN)
+        .args(["writer", "sync", "--directory"])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    gate.entered();
     service
         .request(
             Method::POST,
-            "/scim/v2/Users",
-            user("kept@example.test"),
+            "/scim/v2/Groups",
+            json!({"schemas":["urn:ietf:params:scim:schemas:core:2.0:Group"],"displayName":"Team"}),
             None,
             201,
         )
         .await;
-    assert_eq!(users(&service).await, 1);
+    gate.release();
+    let result = refresh.wait_with_output().unwrap();
+    assert!(result.status.success(), "{}", report(&result));
+    let refreshed = super::directory::published(&to).await;
+    assert!(refreshed.links.is_empty());
+    assert_eq!(refreshed.groups.len(), 1);
     drop(service);
     assert_eq!(served(&to).0["recovering"], true);
+    std::fs::remove_file(&links).unwrap();
+    refused(&writer(&to, &CONFIRM), "directory_links_invalid");
+    std::fs::write(&links, &refused_account).unwrap();
     let confirmed = succeeds(&to, &CONFIRM);
+    assert_eq!(super::directory::published(&to).await.links.len(), 2);
     let (head, identity) = served(&to);
     let directory = identity["inputs"]
         .as_array()
@@ -2170,12 +2296,23 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
 
     // No change since the copy: an empty directory is published, and the
     // readers serve the operator's key.
+    let before = served(&empty).0["identity"].clone();
+    assert_eq!(
+        succeeds(&empty, &["writer", "sync", "--directory"])["changed"],
+        false
+    );
+    assert_eq!(served(&empty).0["identity"], before);
+    std::fs::remove_file(&links).unwrap();
+    refused(&writer(&empty, &CONFIRM), "directory_links_invalid");
+    assert_eq!(served(&empty).0["identity"], before);
+    std::fs::write(&links, &refused_account).unwrap();
     let confirmed = succeeds(&empty, &CONFIRM);
     assert_eq!(confirmed["recovering"], false, "{confirmed}");
     let (head, identity) = served(&empty);
     assert_eq!(head.get("recovering"), None, "{head}");
     assert_eq!(identity["directory"], true, "{identity}");
     assert!(super::directory::published(&empty).await.users.is_empty());
+    assert_eq!(super::directory::published(&empty).await.links.len(), 2);
     refused(&writer(&empty, &ACCEPT), "recovery_not_pending");
     let mut reader = Reader::start_appended(&empty, &root, key_http).await;
     assert_eq!(fetched_by(&reader, &carol, "allowed", "0.txt").await, 1);

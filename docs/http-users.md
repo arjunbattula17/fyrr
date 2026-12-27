@@ -283,8 +283,9 @@ publishes the source on schedule. To do it at once, run
   match by company e-mail after you check e-mail confirmation and set
   `settings.corporate_domains`. It defaults to `[]` (needs v0.3.0).
 - **Every other connector** needs [links between accounts and
-  people](connectors/access.md#connect-accounts-to-people). Keycloak does not provide
-  them, so use `permissions = "fixed"` for these sources.
+  people](identity.md#link-source-accounts-to-people). With v0.3.0, use `links_file`
+  with Keycloak, SCIM or a snapshot. A link wins over verified e-mail. Removing it
+  allows matching by e-mail again. To refuse an account, link it to two different people.
 
 ### 5. Connect an MCP client
 
@@ -296,9 +297,11 @@ codex mcp add fyrr --url https://fyrr.example.com/mcp --oauth-client-id fyrr-mcp
 ```
 
 The ID is needed because Keycloak, as it is installed, does not let unknown clients
-register themselves. The client finds the issuer and the scope on its own, at
-`/.well-known/oauth-protected-resource`. The `WWW-Authenticate` header of a `401` points
-there too. [Connect an agent](connect.md) has the next steps and other clients.
+register themselves. The client finds the issuer and scope by following the
+`WWW-Authenticate` header of a `401`. On 0.2 it points to
+`/.well-known/oauth-protected-resource`. With path-specific discovery (needs v0.3.0),
+a request to `/mcp` points to `/.well-known/oauth-protected-resource/mcp` instead.
+[Connect an agent](connect.md) has the next steps and other clients.
 
 To test without a client, send a search with the access token of a user:
 

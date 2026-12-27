@@ -14,6 +14,7 @@
 | You want to | Read |
 | --- | --- |
 | Set up alerts | [What to alert on](#what-to-alert-on) |
+| Diagnose a failure from an MCP client | [Writer diagnostics](cli.md#writer-diagnostics) (needs v0.3.0) |
 | Know whether fyrr is healthy | [Monitoring](#monitoring) |
 | Understand a log line | [Log lines](#log-lines) |
 | Look up a metric | [Reader metrics](#reader-metrics), [Writer metrics](#writer-metrics) |
@@ -79,9 +80,9 @@ Run `fyrr writer status --json` on a terminal (needs v0.3.0). On earlier version
 | `content_sequence` | It grows after a change is committed | Look for `event=commit_failed` in the [log](#log-lines) |
 | `directory.identity_generation` | It grows after a change of users or groups | Look for `event=directory_pull_failed` in the log |
 
-The [CLI page](cli.md#status) explains every field. **A content sync that fails is not in the
-status.** Look for `event=worker_failed` in the log, or at the metric
-`fyrr_writer_failed_sources`.
+The [CLI page](cli.md#status) explains every field. For the last failure of each source,
+run [`writer status --sources`](cli.md#status) on the writer host (needs v0.3.0).
+You can also check `event=worker_failed` in the log or the metric `fyrr_writer_failed_sources`.
 
 `physical_purge_deadline_at_risk` means that fyrr cannot confirm that deleted text and old
 versions leave storage within `writer.purge_window`. The usual reason is that no maintenance
@@ -172,7 +173,9 @@ client or a command sees stays `storage_unavailable`.
 
 #### Causes of a failed directory pull
 
-`fyrr writer sync --directory` prints only `directory_pull_failed`. The log of
+For `directory_links_invalid`, check the [links file](identity.md#link-source-accounts-to-people). Users and groups can still change (needs v0.3.0).
+
+For a Keycloak read error, `fyrr writer sync --directory` prints `directory_pull_failed`. The log of
 `fyrr writer serve` adds the cause:
 
 | Cause | What it means |

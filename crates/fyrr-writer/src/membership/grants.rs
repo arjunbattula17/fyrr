@@ -44,6 +44,7 @@ pub(super) async fn derive(
         .filter(|_| sourced)
         .map(|snapshot| crate::directory::DirectoryResolver::new(snapshot, &active));
     let mut grants: UserTokens = BTreeMap::new();
+    let mut accounts = BTreeMap::new();
     let mut memberships = BTreeMap::new();
     if let Some(snapshot) = &directory {
         let groups = snapshot
@@ -92,11 +93,12 @@ pub(super) async fn derive(
             resolver.as_ref(),
             &mut grants,
             &mut memberships,
+            &mut accounts,
         )
         .await?;
     }
     container_grants(config, store, root, inputs, &mut grants).await?;
-    set_principals(configured, grants, &memberships);
+    set_principals(configured, grants, &memberships, accounts);
     configured.directory = directory.is_some();
     Ok(())
 }
@@ -107,6 +109,7 @@ pub(super) fn set_principals(
     configured: &mut IdentityArtifact,
     grants: UserTokens,
     memberships: &UserTokens,
+    mut accounts: BTreeMap<String, UserTokens>,
 ) {
     let tokens: BTreeSet<&String> = grants.values().flatten().collect();
     configured.tokens = tokens.into_iter().cloned().collect();
@@ -122,6 +125,12 @@ pub(super) fn set_principals(
     configured.principals = grants
         .into_iter()
         .map(|(key, tokens)| Principal {
+            accounts: accounts
+                .remove(&key)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(source, values)| (source, values.iter().map(index).collect()))
+                .collect(),
             groups: memberships
                 .get(&key)
                 .into_iter()
@@ -218,6 +227,7 @@ pub(crate) fn resolve_accounts(
 pub(crate) async fn unlinked_counts(
     config: &Config,
     identity: &IdentityArtifact,
+    mut unlinked: impl FnMut(&str, String),
 ) -> Result<BTreeMap<String, usize>> {
     let inputs = super::inputs(identity)?;
     let (store, root) = fyrr_storage::namespace_store(config)?;
@@ -253,7 +263,12 @@ pub(crate) async fn unlinked_counts(
             input,
             snapshot.users,
             resolver.as_ref(),
-            |_, key| count += usize::from(key.is_none()),
+            |account, key| {
+                if key.is_none() {
+                    count += 1;
+                    unlinked(&input.id, account);
+                }
+            },
         )?;
         counts.insert(input.id.clone(), count);
     }
@@ -271,6 +286,7 @@ pub(super) async fn source_grants(
     resolver: Option<&crate::directory::DirectoryResolver<'_>>,
     grants: &mut UserTokens,
     memberships: &mut UserTokens,
+    accounts: &mut BTreeMap<String, UserTokens>,
 ) -> Result<()> {
     let snapshot = match verified {
         Some(snapshot) => snapshot,
@@ -284,10 +300,14 @@ pub(super) async fn source_grants(
     })?;
     let tokens = crate::apply::SourceTokens::new(config, hasher, &input.id);
     for (id, key) in &users {
-        grants
+        let token = tokens.token(&format!("usr:{id}"))?;
+        accounts
             .entry(key.clone())
             .or_default()
-            .insert(tokens.token(&format!("usr:{id}"))?);
+            .entry(input.id.clone())
+            .or_default()
+            .insert(token.clone());
+        grants.entry(key.clone()).or_default().insert(token);
     }
     let groups: BTreeMap<String, Vec<String>> = snapshot
         .groups
