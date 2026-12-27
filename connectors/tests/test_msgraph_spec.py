@@ -1,14 +1,18 @@
-"""OneDrive and SharePoint Graph v1.0 responses, including both loopback servers."""
+"""Graph v1.0 responses of the Microsoft connectors, including the loopback servers."""
 
 import json
 import re
 from copy import deepcopy
+from importlib import import_module
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 import requests
 import test_onedrive as od
+import test_onenote as note
+import test_outlook as ol
+import test_outlook_calendar as oc
 import test_sharepoint as sp
 from fake_http import JsonHandler
 from file_scans import scan
@@ -16,7 +20,11 @@ from jsonschema import Draft7Validator
 
 from fyrr_connectors import testkit
 
+mail = ol.mail
+calendar_graph = oc.graph
 onedrive_graph = od.graph
+outlook_graph = ol.outlook
+onenote_graph = note.graph
 sharepoint_graph = sp.graph
 
 
@@ -246,6 +254,229 @@ def test_sharepoint_optional_fields(sharepoint_graph, subtests, answers):
         responses[path] = original
 
 
+def mail_answers():
+    graph = od.graph_object
+
+    def person(name, address):
+        return graph("recipient", emailAddress=graph("emailAddress", name=name, address=address))
+
+    normal = graph("singleValueLegacyExtendedProperty", id="Integer 0x0036", value="0")
+    message = {
+        **ol.MESSAGE,
+        "id": "AAkx",
+        "from": person("Jiří", "jiri@example.org"),
+        "toRecipients": [person("Tým", "team@example.org")],
+        "ccRecipients": [person("Eva", "eva@example.org")],
+        "sentDateTime": "2024-01-01T00:00:00Z",
+        "hasAttachments": True,
+        "singleValueExtendedProperties": [normal, ol.CLASS],
+    }
+    file = {**ol._file("A", b"first"), "lastModifiedDateTime": "2024-01-01T00:00:00Z"}
+    listed = {key: value for key, value in file.items() if key != "contentBytes"}
+    folder = f"/v1.0/users/{ol.MAILBOX}/mailFolders/AAMk%2B%2FA%3D"
+    item = folder + "/messages/AAkx"
+    keys = ("@odata.type", "id", "parentFolderId", "changeKey")
+    return {
+        folder: graph("mailFolder", id=ol.FOLDER, isHidden=False),
+        folder + "/messages": {
+            "value": [message, deepcopy({**ol.MESSAGE, "hasAttachments": False})]
+        },
+        item: {key: message[key] for key in keys},
+        item + "/attachments": {"value": [listed]},
+        item + "/attachments/A": file,
+    }
+
+
+def test_outlook_optional_fields(outlook_graph, mail, subtests, answers):
+    # The usual answers of the other tests match the description too.
+    outlook_graph("content")
+    outlook_graph("permissions", toRecipients=[])
+    full = mail_answers()
+    folder, listing, item, files, file = full
+    alice, bob = (f"{n * 8}-{n * 4}-4444-8444-{n * 12}" for n in "45")
+    own = od.graph_object("user", id=alice, accountEnabled=True)
+
+    def run(kind, token="test-token", **changes):
+        views = {(user, path): full[path] for user in ("test-token", alice, bob) for path in full}
+        views.update({(token, path): body for path, body in changes.items()})
+        mail["answers"] = views
+        return outlook_graph(kind, enabled=True).documents[0]["body"]
+
+    def content(**changes):
+        rows = run("content", **changes)["changes"]
+        return {row["root_id"].rpartition(":")[2]: row for row in rows}
+
+    def readers(**changes):
+        docs = run("permissions", alice, **changes)["documents"]
+        assert len(docs) == 2
+        assert all(any(r.endswith(bob) for r in doc["readers"]) for doc in docs)
+        return {
+            doc["root_id"].rpartition(":")[2]
+            for doc in docs
+            if any(r.endswith(alice) for r in doc["readers"])
+        }
+
+    complete = content()
+    header = {
+        "from": "From: Jiří <jiri@example.org>\n",
+        "toRecipients": "To: Tým <team@example.org>\n",
+        "ccRecipients": "Cc: Eva <eva@example.org>\n",
+        "sentDateTime": "Date: 2024-01-01T00:00:00Z\n",
+    }
+    body = "\na < b & 東京"
+    text = "Přehled\n\n" + "".join(header.values()) + body
+    attached = "Attachment A · Přehled 1.txt\nfirst"
+    assert [s["text"] for s in complete["AAkx"]["sections"]] == [text, attached]
+    assert readers() == {"AAkx", "AAkX"}
+    for path in (listing, item, files, file):
+        for keys, null, answer in variants(path, full[path]):
+            with subtests.test(path=path, field=keys, null=null):
+                field = keys[2:] if keys[:2] == ("value", 0) else keys
+                error = incomplete(keys, null) if path == listing else None
+                if path == listing and field == ("id",):
+                    # A message without an ID could be any of the indexed ones.
+                    error = "outlook_message_invalid"
+                if error:
+                    with pytest.raises(ValueError, match=error):
+                        content(**{path: answer})
+                    assert not readers(**{path: answer})
+                    continue
+                rows = content(**{path: answer})
+                assert rows["AAkX"] == complete["AAkX"]
+                same = rows.get("AAkx") == complete["AAkx"]
+                assert readers(**{path: answer}) == ({"AAkx", "AAkX"} if same else {"AAkX"})
+                texts = [text, attached]
+                if path == listing:
+                    line = header.get(field[0], "")
+                    if field[0] in {"isDraft", "parentFolderId", "singleValueExtendedProperties"}:
+                        assert "AAkx" not in rows
+                        continue
+                    if field[-1] in {"changeKey", "webLink", "receivedDateTime", "contentType"}:
+                        texts = ["\0"]
+                    elif field in {("body",), ("body", "content")}:
+                        texts[0] = text.removesuffix("\n" + body)
+                    elif field[-1] == "name":
+                        name, address = line.split(": ")[1].split(" <")
+                        texts[0] = text.replace(f"{name} <{address}", address.replace(">", ""))
+                    elif line:
+                        texts[0] = text.replace(line, "")
+                    elif field[0] == "subject":
+                        texts[0] = text.replace("Přehled", "(No subject)")
+                elif path == item or incomplete(keys, null):
+                    texts = ["\0"]
+                elif keys != ("@odata.nextLink",):
+                    texts = [text]
+                assert [s["text"] for s in rows["AAkx"]["sections"]] == texts
+    message, sibling = full[listing]["value"]
+    normal, note = message["singleValueExtendedProperties"]
+    private = {**normal, "value": "2"}
+    hidden = {**message, "id": "hidden", "singleValueExtendedProperties": [private, note]}
+    for changes, error in (
+        ({"isDraft": "omit"}, "visibility"),
+        ({"parentFolderId": "omit"}, "visibility"),
+        ({"singleValueExtendedProperties": "omit"}, "visibility"),
+        ({"singleValueExtendedProperties": None}, "visibility"),
+        ({"body": "omit"}, "message"),
+        ({"body": "omit", "singleValueExtendedProperties": "omit"}, "visibility"),
+    ):
+        # A private message that lacks the same field proves nothing.
+        for items in ([message, sibling], [message, sibling, hidden]):
+            page = {"value": deepcopy(items)}
+            for item in page["value"]:
+                for key, value in changes.items():
+                    if value == "omit":
+                        del item[key]
+                    else:
+                        item[key][-1]["value"] = None
+            with subtests.test(missing_everywhere=changes, messages=len(items)):
+                assert not readers(**{listing: page})
+                # A token for Mail.ReadBasic must not empty the index.
+                with pytest.raises(ValueError, match=f"outlook_{error}_invalid"):
+                    content(**{listing: page})
+    # The private message still shows that the token can read texts.
+    rows = content(**{listing: {"value": [hidden, {**sibling, "body": None}]}})
+    assert list(rows) == ["AAkX"] and rows["AAkX"]["sections"] == [{"text": "Přehled"}]
+    unknown = {**private, "value": None}
+    hidden["singleValueExtendedProperties"] = [unknown, private, ol.CLASS]
+    assert list(content(**{listing: {"value": [hidden, sibling]}})) == ["AAkX"]
+    for key in ("isDraft", "parentFolderId"):
+        page = {"value": [{**hidden, key: None}]}
+        assert run("reconcile", **{listing: page})["root_ids"] == []
+    # A draft shows nothing about the properties of other messages.
+    bare = {k: v for k, v in message.items() if k != "singleValueExtendedProperties"}
+    with pytest.raises(ValueError, match="outlook_visibility_invalid"):
+        content(**{listing: {"value": [{**sibling, "isDraft": True}, bare]}})
+    for path, answer in ((folder, full[folder]), ("/v1.0/me", own)):
+        for keys, null, changed in variants(path, answer):
+            with subtests.test(path=path, field=keys, null=null):
+                assert not readers(**{path: changed})
+                if path == folder:
+                    # The whole folder could be another one or hidden.
+                    with pytest.raises(ValueError, match="outlook_folder_invalid"):
+                        content(**{path: changed})
+
+
+def test_onenote_optional_fields(onenote_graph, subtests, answers, monkeypatch):
+    _, replies, calls, origin = onenote_graph
+    monkeypatch.setenv("FYRR_TEST_READER", "reader")
+    settings = {
+        "api_endpoint": origin,
+        "access_token": {"env": "FYRR_TEST_ONENOTE"},
+        "profiles": [{"user_id": note.OTHER, "access_token": {"env": "FYRR_TEST_READER"}}],
+    }
+    scope = {"owner_id": note.OWNER, "section_id": "1-abc!2"}
+    listing, detail = note.LIST + note.EXPAND, note.PAGE + note.EXPAND
+    content = note.PAGE + "/content"
+    other = deepcopy({**note.ROW, "id": "other"})
+    base = note.PAGE.rsplit("/", 1)[0] + "/other"
+    replies[base + note.EXPAND] = other, {}
+    replies[base + "/content"] = replies[content]
+    continuation = note.LIST + "?$skiptoken=a%2Bb"
+    replies[continuation] = {"value": []}, {}
+    page = {"value": [note.ROW, other], "@odata.nextLink": origin + continuation}
+    replies[listing] = page, {}
+
+    def read():
+        [batch] = scan("onenote", settings, scope, {}, readers=()).content(None)
+        return batch.changes.to_pylist()
+
+    known = {row["root_id"]: row["source_revision"] for row in read()}
+
+    def check(blocked, title="Čtení"):
+        row, sibling = read()
+        text = "\n\nSešit & 東京 🦊\nDalší"
+        assert sibling["sections"][0]["text"] == "Čtení" + text
+        assert row["sections"][0]["text"] == ("\0" if blocked else title + text)
+        grants = next(scan("onenote", settings, scope, known, readers=()).permissions(None))
+        same = known[row["root_id"]] == row["source_revision"]
+        assert [bool(doc.readers) for doc in grants.documents] == [same, True]
+        assert not (blocked and same)
+        return row
+
+    for keys, null, answer in variants(note.LIST, page):
+        with subtests.test(listed=keys, null=null):
+            replies[listing] = answer, {}
+            # A page without an ID could be any of the indexed ones.
+            error = "onenote_page_invalid" if keys[2:] == ("id",) else incomplete(keys, null)
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    read()
+                continue
+            calls.clear()
+            check(blocked=keys[0] == "value")
+            assert (content in calls) == ("parentSection" not in keys)
+    replies[listing] = page, {}
+    for keys, null, answer in variants(note.PAGE, note.ROW):
+        with subtests.test(page=keys, null=null):
+            replies[detail] = answer, {}
+            check(blocked=True)
+            if keys[0] in {"title", "lastModifiedDateTime"}:
+                replies[listing] = {"value": [answer, other]}, {}
+                row = check(False, "(Untitled)" if keys[0] == "title" else "Čtení")
+                assert bool(row["updated_at"]) == (keys[0] == "title")
+        replies.update({listing: (page, {}), detail: (note.ROW, {})})
+
+
 @pytest.mark.usefixtures("answers")
 def test_delegated_evidence(sharepoint_graph, subtests):
     responses = sharepoint_graph.responses
@@ -297,12 +528,124 @@ def test_delegated_evidence(sharepoint_graph, subtests):
                         assert doc.readers  # Quarantining a page leaves the library readable.
 
 
-@pytest.mark.parametrize("provider", ["onedrive", "sharepoint"])
+def calendar_page(settings):
+    event = {
+        **oc.EVENT,
+        "isAllDay": True,
+        "start": oc.midnight("2026-03-02"),
+        "end": oc.midnight("2026-03-03"),
+        "location": od.graph_object("location", displayName="Zlín 東京"),
+    }
+    link = settings["api_endpoint"] + oc.PATH + "?$skiptoken=x%2By"
+    return {"value": [event, deepcopy({**oc.EVENT, "id": "E2"})], "@odata.nextLink": link}
+
+
+def test_outlook_calendar_optional_fields(calendar_graph, subtests, answers):
+    run, _, _, settings, views = calendar_graph
+    page = calendar_page(settings)
+    body = "\n\na < b & 東京"
+    full = "Přehled\n\n2026-03-02T00:00:00Z to 2026-03-03T00:00:00Z\nAll day\nZlín 東京" + body
+    texts = {
+        "@odata.nextLink": full,
+        "type": full,
+        "contentType": full,
+        "subject": full.replace("Přehled", "(No subject)"),
+        "isAllDay": full.replace("\nAll day", ""),
+        "location": full.replace("\nZlín 東京", ""),
+        "displayName": full.replace("\nZlín 東京", ""),
+        "body": full.removesuffix(body),
+        "content": full.removesuffix(body),
+    }
+    for keys, null, answer in variants(oc.PATH, page):
+        with subtests.test(field=keys, null=null):
+            views["primary"] = answer
+            error = incomplete(keys, null)
+            if keys[-1] == "id":
+                # An event without an ID could be any of the indexed ones.
+                error = "outlook_calendar_visibility_invalid"
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    run("content")
+                continue
+            *event, sibling = run("content")["changes"]
+            assert sibling["root_id"].endswith(":E2") and sibling["sections"][0]["text"] != "\0"
+            if keys[-1] in {"isCancelled", "isDraft", "sensitivity"}:
+                assert not event
+            else:
+                assert event[0]["sections"] == [{"text": texts.get(keys[-1], "\0")}]
+    for key, error in (
+        ("isCancelled", "visibility"),
+        ("isDraft", "visibility"),
+        ("sensitivity", "visibility"),
+        ("body", "event"),
+    ):
+        with subtests.test(missing_everywhere=key):
+            views["primary"] = {
+                "value": [{k: v for k, v in event.items() if k != key} for event in page["value"]]
+            }
+            # A token for Calendars.ReadBasic must not empty the index.
+            with pytest.raises(ValueError, match=f"outlook_calendar_{error}_invalid"):
+                run("content")
+    # A private event must go even if no other event can be read.
+    event, sibling = page["value"]
+    outside = {"id": "E3", "start": oc.midnight("2026-04-01"), "end": oc.midnight("2026-04-02")}
+    views["primary"] = {
+        "value": [
+            {**event, "sensitivity": "private"},
+            {**sibling, "webLink": None, "body": None},
+            {**event, **outside, "webLink": None},
+        ]
+    }
+    plain = {**oc.EVENT["body"], "content": "Ask <eva@example.org> if a<b", "contentType": None}
+    known = {f"outlook-calendar:{oc.OWNER}:AAMk+/A=:{key}": "old" for key in ("E1", "E2", "E3")}
+    batches = scan("outlook-calendar", settings, oc.SCOPE, known).content(None)
+    changes = [row for batch in batches for row in batch.changes.to_pylist()]
+    assert {row["root_id"][-2:]: row["op"] for row in changes} == {
+        "E1": "delete",
+        "E2": "upsert",
+        "E3": "delete",
+    }
+    views["primary"] = {"value": [{**oc.EVENT, "body": plain}]}
+    [row] = run("content")["changes"]
+    assert row["sections"][0]["text"].endswith("\n\nAsk <eva@example.org> if a<b")
+
+
+@pytest.mark.usefixtures("answers")
+def test_outlook_calendar_evidence(calendar_graph, subtests):
+    _, _, _, settings, views = calendar_graph
+    settings["profiles"] = [
+        {"user_id": oc.USERS["alice"], "access_token": {"env": "FYRR_TEST_ALICE"}}
+    ]
+    page = calendar_page(settings)
+    known = {}
+
+    def source():
+        return scan("outlook-calendar", settings, oc.SCOPE, known, readers=())
+
+    views.update(primary=page, alice=page)
+    for row in next(source().content(None)).changes.to_pylist():
+        known[row["root_id"]] = row["source_revision"]
+    assert all(doc.readers for doc in next(source().permissions(None)).documents)
+    me = od.graph_object("user", id=oc.USERS["alice"], accountEnabled=True)
+    for path, body in (("/v1.0/me", me), (oc.PATH, page)):
+        for keys, null, answer in variants(path, body):
+            with subtests.test(path=path, field=keys, null=null):
+                views["me" if path == "/v1.0/me" else "alice"] = answer
+                event, sibling = next(source().permissions(None)).documents
+                failed = path == "/v1.0/me" or keys[-1] == "id" or incomplete(keys, null)
+                assert bool(sibling.readers) != bool(failed)
+                same = keys[-1] in {"@odata.nextLink", "type", "contentType"}
+                assert bool(event.readers) == (same and not failed)
+        views.update(me=me, alice=page)
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["onedrive", "onenote", "outlook", "outlook-calendar", "sharepoint"],
+)
 def test_simulated_answers(provider, monkeypatch, tmp_path, answers):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))
-    from live_simulated import onedrive, sharepoint
-
-    module = onedrive if provider == "onedrive" else sharepoint
+    module = import_module("live_simulated." + provider.replace("-", "_"))
     with module.fixture(tmp_path, "東京") as (settings, scope, env, reader, revoke, restore):
         for key, value in env.items():
             monkeypatch.setenv(key, value)

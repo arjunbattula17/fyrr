@@ -2,23 +2,20 @@
 
 import hashlib
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
-from typing import Self
 from urllib.parse import quote, urlsplit
 
 from .. import _mail
 from .._files import require_documents
 from .._graph import pages
-from .._graph_access import GraphSnapshot
+from .._graph_access import GraphSnapshot, TokenSettings
 from .._html import text
-from .._item_scan import ItemError
-from .._profiles import Principal
-from .._snapshot import Document, Grant
-from ..arrow import Section, Upsert
-from ..connector import ContentBatcher
+from .._mail_attachments import AttachmentSnapshot, MailDocument
+from .._snapshot import Document
+from ..arrow import Upsert
 from .attachments import attach
 from .config import MAIL_ID, Scope, Settings
 
@@ -41,9 +38,8 @@ _PARAMS = {
 
 
 @dataclass(frozen=True)
-class _Message(Document):
+class _Message(MailDocument):
     change_key: str
-    attach: Callable[[Upsert, int], Upsert] | None = None
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         row = super().upsert(readers, limit)
@@ -51,21 +47,29 @@ class _Message(Document):
         return replace(row, source_revision=revision)
 
 
-def _visible(item: dict) -> bool:
-    if not isinstance(item.get("isDraft"), bool):
+def _visible(item: dict) -> tuple[bool | None, bool]:
+    if not isinstance(item.get("isDraft"), bool | None):
         raise ValueError("outlook_draft_invalid")
-    if item["isDraft"]:
-        return False
-    props = item.get("singleValueExtendedProperties")
+    if item.get("isDraft"):
+        return False, False
+    if "singleValueExtendedProperties" not in item:
+        return None, False
+    props = item["singleValueExtendedProperties"]
     if not isinstance(props, list) or "singleValueExtendedProperties@odata.nextLink" in item:
         raise ValueError("outlook_visibility_invalid")
     # An unset extended property has no entry in the expanded collection, but
     # PidTagMessageClass must be present to prove the filter was evaluated.
     visible = True
+    unknown = None in (item.get("isDraft"), item.get("parentFolderId"))
     has_class = False
     for prop in props:
+        if not isinstance(prop, dict) or "error" in prop:
+            raise ValueError("outlook_visibility_invalid")
+        if None in (prop.get("id"), prop.get("value")):
+            unknown = True
+            continue
         match prop:
-            case {"id": str(key), "value": str(value)} if "error" not in prop:
+            case {"id": str(key), "value": str(value)}:
                 key, value = key.lower(), value.lower()
             case _:
                 raise ValueError("outlook_visibility_invalid")
@@ -79,9 +83,9 @@ def _visible(item: dict) -> bool:
             visible &= value == "false"
         else:
             raise ValueError("outlook_visibility_invalid")
-    if not has_class:
+    if not has_class and not unknown:
         raise ValueError("outlook_visibility_invalid")
-    return visible
+    return None if visible and unknown else visible, not unknown
 
 
 def _timestamp(raw: str) -> datetime:
@@ -109,107 +113,57 @@ def _header(item: dict, name: str) -> _mail.Header:
     return people
 
 
+def _optional(value, kind):
+    if value is not None and not isinstance(value, kind):
+        raise ValueError("outlook_message_invalid")
+    return value
+
+
 def _message(item: dict, mailbox: str) -> _Message:
-    match item:
-        case {
-            "id": str(identity),
-            "changeKey": str(key),
-            "subject": (str() | None) as subject,
-            "body": {"contentType": "text" | "html" as kind, "content": str(content)},
-            "webLink": str(link),
-            "receivedDateTime": str(received),
-        } if re.fullmatch(MAIL_ID, identity) and key.strip():
-            url = urlsplit(link)
-            if url.scheme != "https" or not url.hostname or url.username is not None:
-                raise ValueError("outlook_message_invalid")
-        case _:
+    key = _optional(item.get("changeKey"), str)
+    link = _optional(item.get("webLink"), str)
+    subject = _optional(item.get("subject"), str)
+    received = _optional(item.get("receivedDateTime"), str)
+    body = _optional(item.get("body"), dict) or {}
+    content = _optional(body.get("content"), str)
+    kind = body.get("contentType")
+    if kind not in (None, "text", "html") or (key is not None and not key.strip()):
+        raise ValueError("outlook_message_invalid")
+    if link is not None:
+        url = urlsplit(link)
+        if url.scheme != "https" or not url.hostname or url.username is not None:
             raise ValueError("outlook_message_invalid")
-    try:
-        updated = _timestamp(received)
-    except ValueError:
-        raise ValueError("outlook_timestamp_invalid") from None
-    if updated.tzinfo is None:
-        raise ValueError("outlook_timestamp_invalid")
+    updated = None
+    if received is not None:
+        try:
+            updated = _timestamp(received)
+        except ValueError:
+            raise ValueError("outlook_timestamp_invalid") from None
+        if updated.tzinfo is None:
+            raise ValueError("outlook_timestamp_invalid")
+    root = f"outlook:{mailbox}:{item['id']}"
+    header = partial(_header, item)
+    unreadable = content is not None and kind is None
+    if key is None or link is None or updated is None or unreadable:
+        content = "\0"
+    elif content is None:
+        content = "\n".join(_mail.headers(header))
+    else:
+        content = _mail.render(text(content) if kind == "html" else content, header)
     return _Message(
-        change_key=key,
-        root_id=f"outlook:{mailbox}:{identity}",
+        change_key=key or "",
+        root_id=root,
         source_type="outlook-message",
-        source_uri=link,
+        source_uri=link or root,
         title=subject if subject and subject.strip() else "(No subject)",
-        text=_mail.render(
-            text(content) if kind == "html" else content,
-            lambda name: _header(item, name),
-        ),
+        text=content,
         updated_at=updated,
     )
 
 
-class Outlook(GraphSnapshot[Scope]):
+class Outlook(AttachmentSnapshot[TokenSettings, Scope], GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
-
-    _as_reader: str | None = None
-    _misses: dict[str, set[str | None]] | None = None
-    _first_grants: dict[str, Grant] | None = None
-
-    def _delegate(self, profile: Principal) -> Self:
-        delegate = super()._delegate(profile)
-        delegate._as_reader = self._reader(profile)
-        delegate._misses = self._misses
-        return delegate
-
-    def _confirmed_access(self) -> tuple[set[str], dict[str, Grant]]:
-        if self.context.scope.include_attachments:
-            self._misses = {}
-        try:
-            return super()._confirmed_access()
-        finally:
-            self._misses = self._first_grants = None
-
-    def _checked_access(self) -> dict[str, Grant]:
-        current = super()._checked_access()
-        if self._misses is None:
-            return current
-        if self._first_grants is None:
-            self._first_grants = current
-            return current
-        # A failed attachment may be a reader's only message. Exclude that proof
-        # from both passes before comparing readers, leaving listing failures alone.
-        for root, missed in self._misses.items():
-            for grants in (self._first_grants, current):
-                if None in missed:  # The primary could not prove the message.
-                    grants.pop(root, None)
-                elif grant := grants.get(root):
-                    readers = tuple(r for r in grant.readers if r not in missed)
-                    grants[root] = replace(grant, readers=readers)
-        return current
-
-    def _document_change(self, doc, *, legacy=False):
-        row = super()._document_change(doc, legacy=legacy)
-        if not isinstance(doc, _Message) or not doc.attach or row.sections[0].text == "\0":
-            return row
-        limits = self.context.limits
-        try:
-            candidate = doc.attach(row, limits.document_max_bytes)
-        except ValueError as error:
-            if not isinstance(error, ItemError) and (
-                getattr(error, "status", None) not in (403, 404)
-                or getattr(error, "transient", False)
-            ):
-                raise
-            # Keep the listed root, but never prove access with an incomplete read.
-            if self._misses is not None:
-                self._misses.setdefault(row.root_id, set()).add(self._as_reader)
-            return replace(
-                row, sections=[Section(text="\0")], source_revision="invalid:" + row.source_revision
-            )
-        if candidate is not row:
-            # Even text that fits can push the whole message over the commit budget.
-            batcher = ContentBatcher(limits)
-            encoded = batcher.encode(candidate)
-            if batcher.oversized(encoded) or not self._fits_preparation(encoded):
-                return row
-        return candidate
 
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
@@ -230,18 +184,43 @@ class Outlook(GraphSnapshot[Scope]):
                 raise ValueError("outlook_folder_invalid")
             if folder["isHidden"]:
                 return
+            proven = unclear = False
+            textless: list[Document] | None = []
             for item in pages(api, path + "/messages", params=params):
-                if "error" in item or "@removed" in item:
+                identity = item.get("id")
+                if (
+                    item.keys() & {"error", "@removed"}
+                    or not isinstance(identity, str)
+                    or not re.fullmatch(MAIL_ID, identity)
+                ):
                     raise ValueError("outlook_message_invalid")
-                if item.get("parentFolderId") != scope.folder_id:
+                if item.get("parentFolderId") not in (None, scope.folder_id):
                     raise ValueError("outlook_folder_mismatch")
-                if not _visible(item):
+                visible, complete = _visible(item)
+                unclear = unclear or visible is None
+                proven = proven or complete
+                body = item.get("body")
+                if (
+                    textless is not None
+                    and isinstance(body, dict)
+                    and body.get("content") is not None
+                ):
+                    yield from textless
+                    textless = None
+                if not visible:
                     continue
                 message = _message(item, mailbox)
-                if scope.include_attachments:
-                    if not isinstance(item.get("hasAttachments"), bool):
-                        raise ValueError("outlook_message_invalid")
-                    if item["hasAttachments"]:
-                        # Reconciliation needs only IDs. Read files on content and proof passes.
-                        message = replace(message, attach=partial(attach, api, path, item))
-                yield message
+                if (
+                    scope.include_attachments
+                    and _optional(item.get("hasAttachments"), bool) is not False
+                ):
+                    # Reconciliation needs only IDs. Read files on content and proof passes.
+                    message = replace(message, attach=partial(attach, api, path, item))
+                if textless is None:
+                    yield message
+                else:
+                    textless.append(message)
+            if unclear and not proven:
+                raise ValueError("outlook_visibility_invalid")
+            if textless:
+                raise ValueError("outlook_message_invalid")

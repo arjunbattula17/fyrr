@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 61 of them, listed [below](#all-connectors).
+>   fyrr. There are 62 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -167,6 +167,7 @@ supports `fixed`.
 | [Gmail](gmail.md) | `gmail` | Messages with one label in one mailbox | Profiles | Simulated |
 | [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Simulated |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
+| [Granola](granola.md) (needs v0.3.0) | `granola` | Meeting summaries and transcripts | Fixed readers only | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
 | [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
@@ -241,8 +242,8 @@ everywhere:
   [the next permissions run](access.md#what-readers-see-when-something-changes).
 - **Deleted documents** disappear after a sync that is sure they are gone. Most connectors
   read the whole source every time. When a document is missing, they read it all again in
-  the same run before they delete. GitHub, Google Drive, Jira Cloud, Notion and Slack read
-  only what changed. They find some deletions only in a complete listing, once a day by
+  the same run before they delete. GitHub, Google Drive, Granola, Jira Cloud, Notion and Slack
+  read only what changed. They find some deletions only in a complete listing, once a day by
   default (`intervals.reconcile`). To run it at once:
   `fyrr writer sync SOURCE --kind reconcile`.
 - **An empty folder or prefix** of a file service does not delete its documents. See
@@ -350,9 +351,26 @@ large one it takes long and uses up requests.
 No output means that the read worked. The script knows neither where the last sync stopped
 nor what is indexed, so it cannot show a failure that depends on them.
 
+## Subtitles (needs v0.3.0)
+
+Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint
+and SMB read `.vtt` and `.srt` files as [local files](local-files.md#subtitles-needs-v030)
+do: in parts of about half a minute that start with their time, such as `[0:12:34]`. The
+first part starts with the file name.
+
+The first content sync after the upgrade adds the subtitle files that are already in the
+folder. They are read by default, like `.txt` files. With `permissions = "sync"`, run a
+permissions sync and commit as well before anyone can find them. They count towards the
+limit of 100,000 documents of a source.
+
+A subtitle file that is not UTF-8 or cannot be read as subtitles goes into
+[quarantine](../architecture.md#terms). If a source has no other file that fyrr can read,
+the sync fails with `no_readable_items` and deletes nothing. Save the file as UTF-8 or
+move it out of the folder.
+
 ## PDF and Office files
 
-These connectors read `.txt` and `.md` files, and PDF, DOCX, XLSX and PPTX files when
+These connectors read `.txt`, `.md` and subtitle files, and PDF, DOCX, XLSX and PPTX files when
 you ask for them: Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud,
 OneDrive, S3, SharePoint and SMB. [Local files](local-files.md) and
 [Google Drive](google-drive.md) can do it too, with settings of their own.
@@ -370,6 +388,24 @@ OneDrive, S3, SharePoint and SMB. [Local files](local-files.md) and
    include_documents = true
    ```
 
+**Find the passage (needs v0.3.0).** Each PDF page with text starts a record
+with its page number, such as `[Page 3]`. Blank pages still count. Word headings
+start new sections. Text before the first heading stays together, including tables.
+A long page or section repeats its page number or heading on each continuation
+record. A short search excerpt can start past the label. Ask for `output: "content"`
+or [fetch the document](../mcp-tools.md#fetch) to see it.
+
+**After the upgrade**, [local files](local-files.md#pdf-and-office-files) and
+[Google Drive](google-drive.md#documents) keep the old layout until the file gets
+a new revision. The other file connectors already read files from a 0.2 index
+again once to start tracking their versions. That download also picks up the new
+layout. With synchronized access, sync permissions after the content commit.
+Files already tracked by version need no extra download. Even `--full` leaves
+unchanged local and version-tracked files without labels until the next edit.
+The first commit with labels writes new record IDs and updates the access
+policy for the same readers.
+Each new record can cost an embedding if the namespace uses vectors.
+
 What to expect:
 
 - A PDF needs a text layer. fyrr does no OCR, and refuses encrypted files.
@@ -377,7 +413,7 @@ What to expect:
   deleted text.
 - A file without any text is not indexed. If it was before, it is removed.
 - A damaged file, or one that takes the parser over 20 seconds, goes into quarantine.
-- Both the file and its text must fit `writer.document_max_bytes`.
+- Both the file and its text, including repeated labels, must fit `writer.document_max_bytes`.
 - The parser runs in a process of its own, without the connector's credentials. On
   Linux it gets 768 MiB of memory and 15 seconds of processor time. If it cannot
   start, the run fails and the next one tries again.

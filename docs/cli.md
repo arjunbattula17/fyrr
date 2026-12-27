@@ -247,6 +247,11 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer repair-sidecars` | Writes missing or damaged [sidecars](operations.md#sidecars). [Details](#repair-sidecars). |
 | `writer restore PUBLICATION` | Publishes an earlier version of a write API namespace again. [Details](#restore). |
 | `writer restore --missing-head` | Repairs a namespace whose current publication manifest is missing. [Details](#repair-a-missing-manifest). |
+| `writer document hide --source SOURCE --root-id ID` | [Hide one document](#hide-one-document) from every reader (needs v0.3.0). |
+| `writer document hide --url URL` | Hide one published document by its exact URL (needs v0.3.0). |
+| `writer document show --source SOURCE --root-id ID` | Restore normal permissions (needs v0.3.0). |
+| `writer document show --url URL` | Restore normal permissions by exact URL (needs v0.3.0). |
+| `writer document list` | List hidden source and root IDs (needs v0.3.0). |
 | `writer source retire SOURCE` | Stops serving a source, for good. [Details](#retire-and-purge-a-source). |
 | `writer source purge SOURCE [--confirm]` | Without `--confirm`, prints the plan. With it, retires the source and deletes its data. [Details](#retire-and-purge-a-source). |
 | `writer keys` | Publishes the configured API keys. [Details](#publish-api-keys). |
@@ -925,6 +930,36 @@ With each of these codes, nothing but the lease was written.
   missing](backup.md#when-the-publication-manifest-is-missing). One more: Lance recorded
   no list of files for an index of the current version.
 
+### Hide one document
+
+**Needs v0.3.0. Upgrade all readers and then all writers before the first hide.**
+While any document is hidden, readers and writers of 0.2.1 refuse
+[policy 7.0](upgrades.md#namespace-formats) for the whole namespace.
+The writer publishes the change immediately. Readers apply
+it at their next version check, [within 60 seconds](security.md#revocation).
+
+```sh
+fyrr writer document hide --source incremental --root-id a
+fyrr writer document list
+fyrr writer document show --url test://a
+```
+
+Both `hide` and `show` take either `--source SOURCE --root-id ID` or `--url URL`.
+Use the IDs even before indexing, or after the URL changes. For a write API row,
+use source `_api` and the row ID. A URL must match exactly one published document.
+For `document_url_not_unique`, check the URL or use the IDs.
+If `writer serve` is busy and `hide` or `show` exits with 75 (`committer_busy`),
+retry the command.
+
+The commands return `changed` and the policy's `schema_version`. Repeating a
+change returns `false`. Keep the output of `list` private. It contains every
+hidden `source_id` and `root_id` in the namespace. At 64 entries,
+`hidden_documents_full` means you must show a document before hiding another.
+
+A hidden document stays indexed. The rule covers all its sections and later
+revisions, including after a full sync or maintenance. Showing it restores
+normal permission checks. Showing the last one restores policy 5.0 or 6.0.
+
 ### Retire and purge a source
 
 ```sh
@@ -992,3 +1027,31 @@ FYRR_JIRA_API_TOKEN = "jira"
 
 If the command exits 1 with `lease_lost`, another writer took over the namespace meanwhile, and
 its value stays. Run the command again if you still want yours.
+
+#### Replace a Google access token
+
+A pasted token expires. To replace it without editing the source each time, keep
+its `access_token` reference and add a mapping under `[writer.credentials]`.
+For the Gmail example, the first entry reads the mailbox. Add the second only
+if Alice has a reader profile.
+
+```toml
+[writer.credentials]
+FYRR_GMAIL_TOKEN = "gmail-ops"
+FYRR_GMAIL_ALICE = "gmail-ops-alice"
+```
+
+With the [namespace and encryption key](#store-a-credential) ready, put each new
+token in its own environment variable. Run the matching command before expiry.
+Repeat it with the same name to replace that token for the next run.
+
+```sh
+fyrr writer credential --name gmail-ops --from-env FYRR_GMAIL_TOKEN
+fyrr writer credential --name gmail-ops-alice --from-env FYRR_GMAIL_ALICE
+```
+
+For another source, substitute its variable and a unique stored name in both
+places. A refused personal token excludes that reader. For a failed content
+read, run `fyrr writer status --sources --json` on the writer host (needs v0.3.0).
+In `last_failure.next`, “refused authentication” means check the credential or
+delegation. “Denied access” means check the permissions on the source.

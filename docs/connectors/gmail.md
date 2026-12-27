@@ -5,9 +5,10 @@
 > - **Reads** the messages with one label in one Gmail account.
 > - **Indexes** the subject and body. You can also search for senders, recipients
 >   and sent dates (needs v0.3.0).
-> - **Leaves out** drafts, spam, trash and attachments.
-> - **Needs** an OAuth access token with `gmail.readonly`. Such a token can read the whole
->   mailbox; the connector keeps to the label.
+> - **Leaves out** drafts, spam, trash and, by default,
+>   [attachments](#search-attachments-needs-v030).
+> - **Needs** a delegated service account (needs v0.3.0) or an OAuth token.
+>   Both use `gmail.readonly`, which can read the whole mailbox. fyrr keeps to the label.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles), and suit only
 >   very [small labels](#limits).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -20,8 +21,7 @@
 2. Turn on the Gmail API, and get an OAuth access token for the account with the
    [`gmail.readonly`
    scope](https://developers.google.com/workspace/gmail/api/auth/scopes). Put it into
-   `FYRR_GMAIL_TOKEN` in the writer's environment. The connector does not renew it:
-   replace it before it expires, and restart the writer.
+   `FYRR_GMAIL_TOKEN` in the writer's environment.
 3. Find the label's `id` in the [label
    list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels/list).
    Upper and lower case matter. For the inbox use `INBOX`.
@@ -46,6 +46,22 @@ label_id = "Label_123"
 as labels.
 
 Readers also get the replies and forwarded mail quoted in a message.
+
+Pasted tokens expire. To [replace the token](../cli.md#replace-a-google-access-token),
+map `FYRR_GMAIL_TOKEN = "gmail-ops"` under `[writer.credentials]` and run
+`fyrr writer credential --name gmail-ops --from-env FYRR_GMAIL_TOKEN`.
+
+## Automatic renewal for content (needs v0.3.0)
+
+Have a Workspace administrator authorize the service account's client ID for
+[domain-wide delegation](https://developers.google.com/identity/protocols/oauth2/service-account)
+with `https://www.googleapis.com/auth/gmail.readonly`. The writer acts as
+`scope.account`. For personal Gmail accounts, keep the pasted token.
+
+Put the [JSON key](https://developers.google.com/workspace/guides/create-credentials)
+in `FYRR_GMAIL_KEY`. Under `[sources.settings]`, replace `access_token` with
+`service_account = { env = "FYRR_GMAIL_KEY" }`.
+Keep the default API endpoint. The writer renews the token during the scan.
 
 ## Documents
 
@@ -78,6 +94,44 @@ included) or with a run of 64 commas, periods or semicolons.
 labels](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list),
 so the connector checks each one. A message that is not valid UTF-8 goes into quarantine.
 
+## Search attachments (needs v0.3.0)
+
+To find a message by words in its attachments, install the `documents` extra
+in the writer's Python environment. Set `include_attachments = true` next to
+`label_id` under `[sources.scope]`. Run a content sync and, with `sync`, a
+permissions sync. Commit them together.
+
+A result opens the Gmail message. Each record starts with the MIME part
+number and filename, such as `Attachment 3 · report.docx`. The number
+distinguishes files with the same name. Nested parts use numbers like `2.1`.
+
+- fyrr considers the first eight named files per message. It reads UTF-8
+  `.txt` and `.md` and [PDF and Office files](README.md#pdf-and-office-files)
+  (`.pdf`, `.docx`, `.xlsx`, `.pptx`). It skips attached messages and
+  unsupported, encrypted, empty, damaged or timed-out files. It never follows
+  links or marks messages as read.
+- Decoded files together must fit both `writer.document_max_bytes` and the
+  16 MiB response limit. Each encoded response must also fit that limit.
+  The subject, body and extracted text share `writer.document_max_bytes`.
+  A file that does not fit is skipped in full. If the combined message
+  exceeds the commit budget, fyrr keeps the original message alone.
+- Each content pass reads the messages again. Files included in the message
+  cost no extra requests. For separate files, each account makes up to eight
+  extra GET requests and reads the message once more to check it. These
+  requests leave room for fewer messages per run. Use a small label and
+  raise [`--timeout`](../cli.md#sync-sources) for `writer sync` or
+  `writer serve` if downloads and extraction take too long.
+- With `fixed`, everyone in `readers` can search the attachments. With `sync`,
+  each reader and the primary account must prove the indexed message revision,
+  including the part IDs, file bytes and extracted text. Losing mailbox access
+  removes that reader's grants on the next permissions sync and commit.
+- If Gmail denies a file, reports it missing or changes the message during
+  download, the other messages still sync. Content keeps the last published
+  version for retry. A permissions sync withholds the affected grant until
+  both checks succeed. Replacing or detaching a file updates the message on
+  the next content pass and commit. Turning the option off also removes the
+  attachment text.
+
 ## Large labels (needs v0.3.0)
 
 With `fixed`, you can import up to 100,000 messages across several runs.
@@ -90,7 +144,7 @@ Each run checks the mailbox and label and starts listing IDs from the first
 page. It asks for up to 500 IDs at a time. Gmail can return fewer. A page
 token never has to survive a restart. Outside drafts, [only labels can
 change](https://developers.google.com/workspace/gmail/api/guides/sync), so
-fyrr can skip the bodies of messages it already has. It reads them again on
+by default fyrr can skip the bodies of messages it already has. It reads them again on
 upgrade, after a change of fixed readers or if the saved progress is invalid.
 The refresh checks its saved position against indexed IDs and revisions.
 It reads new mail and retries quarantined messages along the way. A change
@@ -129,13 +183,20 @@ costs 60. So the connector reads about 100 messages a minute.
   still require two complete walks per account. Each account must independently
   open the right mailbox and read the indexed revision.
 
-With `sync` (needs v0.3.0), each permissions or members walk needs two
+With `sync` (needs v0.3.0) and attachments off, each permissions or members walk needs two
 requests for the mailbox and label, one per list page and one per indexed
 message still on the label. With no retries, the ceiling is **9,998 minus
 the number of pages**. This allows 9,978 messages with 500 IDs per page,
 or 9,899 with 100. A label of 10,500 messages on 21 pages has room for
 9,977 indexed messages. The content sync reserves space for the messages
 already indexed and leaves excess messages unindexed.
+
+With attachments on, the content sync reserves ten requests per indexed
+message after the mailbox, label and list pages. For example, with 21 pages
+there is room for 997 messages. Each reader needs the same headroom.
+If you enable attachments on a large label already indexed with `sync`,
+the downloads and message rechecks can push a permissions or members
+walk past 10,000 requests. Reduce the label before enabling the option.
 
 Shorter pages, label growth and retries can leave less room on a later
 walk. If the indexed messages no longer fit, the rights check can fail.
@@ -147,6 +208,8 @@ and recovery, label changes and deletion. Check search and fetch as two readers
 before and after revoking one credential.
 
 ## Synchronized access
+
+Even with a service account, [replace each personal token](../cli.md#replace-a-google-access-token) before it expires.
 
 Use this only when several people have access to **the same mailbox**, each with a
 credential of their own. Alice's own mailbox with a label of the same name gives her

@@ -17,6 +17,7 @@
 | List documents in an order, or visit all of them | [Ordering a listing](#ordering-a-listing), [Paging and scanning](#paging-and-scanning) |
 | Read a document, or more text around a hit | [`fetch`](#fetch) |
 | See which projects, authors, source types and connector attributes exist | [`list_filters`](#list_filters) |
+| Check which sources you can search and when fyrr last read them | [Source freshness](#source-freshness-needs-v030) |
 | Count documents | [`aggregate`](#aggregate) |
 | Choose the reply format, or tell the agent when to search | [Reply formats](#reply-formats), [Instructions for the agent](#instructions-for-the-agent) |
 | Understand an error | [Errors](#errors) |
@@ -613,6 +614,7 @@ Lists the values that you can pass to `projects`, `source_types`, `authors` and
 
 | Argument | Meaning |
 | --- | --- |
+| `include_sources` | Set to `true` for [source freshness](#source-freshness-needs-v030). Defaults to `false`. |
 | `deadline_ms` | 1–300000; default 10 s. |
 
 ```json
@@ -634,6 +636,35 @@ Lists the values that you can pass to `projects`, `source_types`, `authors` and
 - If the caller can read more than `reader.filter_count_max_rows` rows, the answer is
   `scan_limit_exceeded` and holds no counts. fyrr counts rows here before it joins the
   records of a document. This tool has no filter to narrow, so raise the setting.
+
+### Source freshness (needs v0.3.0)
+
+When a search finds nothing, call `list_filters` with `{"include_sources": true}`.
+Tell the user how long ago fyrr last read the relevant source. For example,
+“I found no matching ticket. The last Jira read was three days ago.”
+
+The reply includes these fields alongside the counts.
+
+```json
+{
+  "sources": {
+    "last_read_at": {"jira-eng": "2026-09-30T10:00:00Z"},
+    "note": "Not listed can mean not connected or not allowed. Empty sources are also omitted."
+  },
+  "metadata": {"publication_id": "pub-000042", "committed_at": "2026-09-30T10:01:30Z"}
+}
+```
+
+- Only sources with at least one document you can read appear. An empty list
+  tells you nothing about other sources. Search filters can narrow this set.
+- `last_read_at` maps each source ID to its last completed content read.
+  `null` means the time is unknown, including for direct writes (`_api`).
+- `committed_at` dates the publication used for these counts. Compare
+  `publication_id` with the search response before attributing the counts to
+  the same publication. A later read may have found no changes or may still
+  await publication.
+- Only this option reads the content cursor for each visible connector.
+  Compact replies also show the publication time and the same caveat.
 
 ### Memory for counting
 
@@ -687,10 +718,19 @@ The same tools are served in two ways:
 | Who the caller is | `identity.stdio_user` | The OIDC access token or [API key](identity.md#identityapi_keys) of each request |
 | Rules | Below | Below, and the [HTTP boundary](http-users.md#http-boundary) |
 
-- **Handshake over stdio.** The client completes `initialize` and
-  `notifications/initialized` before it calls a tool.
-- **Protocol revision.** fyrr prefers `2025-11-25`. It also negotiates `2025-06-18` and
-  `2025-03-26`.
+- **MCP `2026-07-28` (needs v0.3.0).** Start with `server/discover` to see the
+  supported revisions and capabilities, or list or call tools directly. There is
+  no handshake or session. In every request, set
+  `params._meta["io.modelcontextprotocol/protocolVersion"]` to `"2026-07-28"` and
+  `params._meta["io.modelcontextprotocol/clientCapabilities"]` to your capabilities
+  (`{}` if none). Over HTTP, send the same version in `MCP-Protocol-Version`,
+  the method in `Mcp-Method` and, for `tools/call`, the tool name in `Mcp-Name`.
+  Results carry `resultType: "complete"` and identify fyrr in `_meta`.
+  Discovery and tool lists have `cacheScope: "private"` and `ttlMs: 0`.
+  Request them again when needed. Never share them between callers.
+- **Earlier revisions.** The reader negotiates `2025-11-25` (preferred for
+  `initialize`), `2025-06-18` and `2025-03-26`. Over stdio, complete
+  `initialize` and `notifications/initialized` before calling a tool.
 - **Frames over stdio.** Frames over 1 MiB close the transport. A frame that is not JSON
   is ignored.
 - **Unknown tools and invalid arguments** return a tool error. The reader keeps running.
@@ -699,7 +739,7 @@ The same tools are served in two ways:
 
 ### Instructions for the agent
 
-The `initialize` result carries `instructions`: a short text that says what fyrr searches
+The `initialize` or `server/discover` result carries `instructions`, a short text that says what fyrr searches
 and asks the agent to search it before it looks through files. The MCP client decides
 whether the agent sees it.
 

@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 import pytest
 from fake_http import JsonHandler, Serving
+from test_onedrive import graph_object
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -14,12 +15,13 @@ OTHER = "22222222-2222-4222-8222-222222222222"
 LIST = f"/v1.0/users/{OWNER}/onenote/sections/1-abc%212/pages"
 PAGE = f"/v1.0/users/{OWNER}/onenote/pages/1-def%216"
 EXPAND = "?%24expand=parentSection"
-ROW = {
-    "id": "1-def!6",
-    "title": "Čtení",
-    "lastModifiedDateTime": "2026-03-01T10:00:00Z",
-    "parentSection": {"id": "1-abc!2"},
-}
+ROW = graph_object(
+    "onenotePage",
+    id="1-def!6",
+    title="Čtení",
+    lastModifiedDateTime="2026-03-01T10:00:00Z",
+    parentSection=graph_object("onenoteSection", id="1-abc!2"),
+)
 HTML = (
     '<html><head><!-- <body> -->\n<title>Čtení</title></head><body title="x > y">'
     '<p>Se<b>šit</b> &amp; 東京 🦊</p><img src="https://other.invalid/image" />'
@@ -41,7 +43,7 @@ def graph(monkeypatch):
             calls.append(self.path)
             if self.headers.get("Authorization") == "Bearer reader":
                 if self.path.startswith("/v1.0/me?"):
-                    return self.send_json(200, {"id": OTHER, "accountEnabled": True})
+                    return self.send_json(200, graph_object("user", id=OTHER, accountEnabled=True))
             elif self.headers.get("Authorization") != "Bearer synthetic":
                 return self.send_json(401, {})
             if self.path not in replies:

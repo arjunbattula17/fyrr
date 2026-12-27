@@ -53,6 +53,7 @@ BUNDLED = [
     "google-calendar",
     "google-chat",
     "google-drive",
+    "granola",
     "guru",
     "hubspot",
     "imap",
@@ -123,7 +124,7 @@ def test_bundled_connectors_are_installed_providers() -> None:
         for entry in discovered["providers"]
         if entry["info"]["connection_types"] == ["fixed"]
     }
-    assert fixed_only == {"jsonl", "mattermost", "paperless-ngx", "shortcut"}
+    assert fixed_only == {"granola", "jsonl", "mattermost", "paperless-ngx", "shortcut"}
     # Only Google Drive states a revision order (#915).
     ordered = {
         entry["entry_point"]

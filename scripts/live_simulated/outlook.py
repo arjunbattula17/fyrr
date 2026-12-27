@@ -20,6 +20,14 @@ FOLDER = "AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OAAuAAAAAAAiQ8W967
 MESSAGE = "AAkALgAAAAAAHYQDEapmEc2byACqAC-EWg0AIiLKjG2I7E_Xv0_ys6MD0wAAGvliqQAAEA=="
 
 
+def _typed(kind, **fields):
+    return {"@odata.type": f"#microsoft.graph.{kind}", **fields}
+
+
+def _person(**fields):
+    return _typed("recipient", emailAddress=_typed("emailAddress", **fields))
+
+
 def fixture(work, marker):
     folder = f"/v1.0/users/{IDS[INDEXER]}/mailFolders/{quote(FOLDER)}"
     message = {
@@ -28,10 +36,10 @@ def fixture(work, marker):
         "isDraft": False,
         "changeKey": "CQAAABYAAACY4MQpaFz9SbqUDe4+bs88AACbyS4H",
         "subject": "Planning",
-        "body": {"contentType": "text", "content": f"Notes {marker}\r\n"},
+        "body": _typed("itemBody", contentType="text", content=f"Notes {marker}\r\n"),
         "webLink": "https://outlook.office365.com/owa/?ItemID=" + quote(MESSAGE),
-        "from": {"emailAddress": {"name": "Planning", "address": "planning@example.org"}},
-        "toRecipients": [{"emailAddress": {"address": "team@example.org"}}],
+        "from": _person(name="Planning", address="planning@example.org"),
+        "toRecipients": [_person(address="team@example.org")],
         "ccRecipients": [],
         "sentDateTime": "2026-03-01T09:59:00Z",
         "receivedDateTime": "2026-03-01T10:00:00Z",
@@ -44,12 +52,16 @@ def fixture(work, marker):
         " or id eq 'Boolean {00062008-0000-0000-C000-000000000046} Id 0x8506')",
         "$top": "25",
     }
-    expanded = {"singleValueExtendedProperties": [{"id": "String 0x1a", "value": "IPM.Note"}]}
+    expanded = {
+        "singleValueExtendedProperties": [
+            _typed("singleValueLegacyExtendedProperty", id="String 0x1a", value="IPM.Note")
+        ]
+    }
     return graph(
         {"mailbox_id": IDS[INDEXER], "folder_id": FOLDER},
         {
-            folder: ({"$select": "id,isHidden"}, {"id": FOLDER, "isHidden": False}),
-            folder + "/messages": (fields, {"value": [message | expanded]}),
+            folder: ({"$select": "id,isHidden"}, _typed("mailFolder", id=FOLDER, isHidden=False)),
+            folder + "/messages": (fields, {"value": [_typed("message", **message) | expanded]}),
         },
         denied=(403, "ErrorAccessDenied"),
     )

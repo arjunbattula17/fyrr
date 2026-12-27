@@ -290,27 +290,23 @@ impl PreparedReader {
         predicate: &str,
         admitted: &RowAddrMask,
     ) -> Result<RowAddrTreeMap> {
-        let started = Instant::now();
         let scan = Self::filter_scan(dataset, predicate)?;
         let mut plan = scan
             .create_plan()
             .await
             .map_err(|_| Self::scan_failed(&scan))?;
-        if let Some((allowed, count)) = Self::exact_index_rows(dataset, &mut plan).await? {
+        if let Some((allowed, _)) = Self::exact_index_rows(dataset, &mut plan).await? {
             if !admitted.selects_all(&allowed) {
                 return Err(AuthorizationUnavailable);
             }
-            Self::mask_measured("filter", started, count);
             return Ok(allowed);
         }
-        let (mut allowed, mut scanned) = (RowAddrTreeMap::new(), 0u64);
+        let mut allowed = RowAddrTreeMap::new();
         let mut stream = execute_plan(plan, Default::default()).map_err(|_| StorageUnavailable)?;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             let batch = ids(&batch)?.values();
-            scanned += batch.len() as u64;
             crate::search::row_masks::admit_checked(&mut allowed, batch, admitted)?;
         }
-        Self::mask_measured("filter", started, scanned);
         Ok(allowed)
     }
     /// Records the time of a request's row mask of `kind` and its `rows`, which
@@ -479,9 +475,24 @@ impl PreparedReader {
         let admitted = self.rows.eligible();
         self.broad_filter(admitted, "filter", filter, || async {
             let _turn = self.scan_turn().await?;
-            Self::filter_rows(&self.dataset, &predicate, admitted)
-                .await
-                .map(RowAddrMask::from_allowed)
+            let started = Instant::now();
+            // The scalar indexes know the grant, but not the version's
+            // withdrawals. Apply those before checking or counting the rows.
+            let hidden = self.hidden_rows();
+            let rows = if hidden.is_empty() {
+                Self::filter_rows(&self.dataset, &predicate, admitted).await?
+            } else {
+                let rows =
+                    Self::filter_rows(&self.dataset, &predicate, &RowAddrMask::all_rows()).await?;
+                let visible = rows - crate::search::row_masks::withdrawn(hidden);
+                if !admitted.selects_all(&visible) {
+                    return Err(AuthorizationUnavailable);
+                }
+                visible
+            };
+            let mask = RowAddrMask::from_allowed(rows);
+            Self::mask_measured("filter", started, mask.max_len().unwrap_or(0));
+            Ok(mask)
         })
         .await
     }
@@ -817,6 +828,21 @@ impl PreparedReader {
         }
         Ok(scan)
     }
+    /// Listing and counts bypass the admission mask. Preserve scalar index
+    /// selection and discard withdrawals before ordering, limits and grouping.
+    fn visible_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let hidden = self.hidden_rows();
+        if hidden.is_empty() {
+            return Ok(batch);
+        }
+        let keep = arrow_array::BooleanArray::from_iter(ids(&batch)?.values().iter().map(|id| {
+            let i = hidden.partition_point(|[_, end]| end <= id);
+            Some(hidden.get(i).is_none_or(|[start, _]| id < start))
+        }));
+        lance::deps::datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+            .map_err(|_| PublicationRowsInvalid)
+    }
+
     /// The permission predicate, and the request's filter beside it.
     fn filtered_predicate(&self, filter: Option<&Filter>) -> Result<String> {
         let predicate = self.admission_predicate()?;
@@ -872,7 +898,7 @@ impl PreparedReader {
             .map_err(|_| Self::scan_failed(&scan))?;
         let mut page = FirstDocuments::new(&order, page_end);
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-            page.push(&batch)?;
+            page.push(&self.visible_batch(batch)?)?;
         }
         // The offset counts documents, not rows: a connector document has
         // several records.
@@ -904,9 +930,58 @@ impl PreparedReader {
             telemetry,
             None,
             args.members.fields.as_ref(),
+            &[],
         )
         .await
     }
+    /// Read mutable cursors only after the permission-filtered scan, before
+    /// the final grant check. A read can be newer than the pinned publication.
+    async fn source_reads(&self, sources: &mut SourceReads) -> Result<()> {
+        use fyrr_core::connector::{API_SOURCE_ID, CursorState, SyncKind};
+        use fyrr_storage::{StorageError, cursor_path, read_optional_contract};
+
+        let kind = SyncKind::Content;
+        for (id, at) in &mut sources.last_read_at {
+            if id == API_SOURCE_ID {
+                continue;
+            }
+            let path = cursor_path(&self.namespace.control_root, id, kind);
+            let cursor =
+                match read_optional_contract::<CursorState>(self.control_store.as_ref(), &path)
+                    .await
+                {
+                    Ok(Some(cursor)) => cursor,
+                    Ok(None)
+                    | Err(StorageError::PublicationInvalid | StorageError::NamespaceLayoutOld) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+            if cursor.namespace != self.manifest.namespace
+                || cursor.source_id != *id
+                || cursor.kind != kind
+                || cursor.updated_at <= chrono::DateTime::UNIX_EPOCH
+            {
+                continue;
+            }
+            // A restored cursor behind the published chain cannot date its last read.
+            if let Some(end) = self
+                .manifest
+                .chains
+                .get(id)
+                .and_then(|kinds| kinds.get(&kind))
+                && cursor
+                    .last
+                    .as_ref()
+                    .is_none_or(|last| last.sequence <= end.sequence && last != end)
+            {
+                continue;
+            }
+            *at = Some(McpTime(cursor.updated_at));
+        }
+        Ok(())
+    }
+
     /// Scans once the documents the caller may read and `filter` selects, and
     /// calls `visit` with each batch and the rows in it that are the first row
     /// of a document, which hold `columns`. Group by `source_id` and `root_id`
@@ -919,6 +994,7 @@ impl PreparedReader {
         &mut self,
         filter: Option<&Filter>,
         columns: &[&str],
+        mut sources: Option<&mut SourceReads>,
         mut visit: impl FnMut(&RecordBatch, &[usize]) -> Result<()>,
     ) -> Result<ResponseMetadata> {
         let (start, before, mut telemetry, _pin) = self.request_prologue(false).await?;
@@ -932,16 +1008,22 @@ impl PreparedReader {
             } else {
                 &["source_id", "root_id"]
             };
-            let projection: BTreeSet<&str> = key.iter().chain(columns).copied().collect();
+            let mut projection: BTreeSet<&str> = key.iter().chain(columns).copied().collect();
+            if sources.is_some() {
+                projection.insert("source_id");
+            }
             let mut scan = self.dataset.scan();
             scan.project(&projection.into_iter().collect::<Vec<_>>())
                 .map_err(|_| IncompatibleIndex)?;
             scan.filter(&predicate).map_err(|_| IncompatibleIndex)?;
-            scan.limit(
-                Some((self.namespace.config.reader.filter_count_max_rows + 1) as i64),
-                None,
-            )
-            .map_err(|_| IncompatibleIndex)?;
+            let hidden = self.hidden_rows();
+            if !hidden.is_empty() {
+                scan.with_row_id();
+            }
+            let skipped = hidden.iter().map(|[start, end]| end - start).sum::<u64>();
+            let limit = self.namespace.config.reader.filter_count_max_rows as u64 + skipped + 1;
+            scan.limit(Some(limit as i64), None)
+                .map_err(|_| IncompatibleIndex)?;
             let mut stream = scan
                 .try_into_stream()
                 .await
@@ -950,6 +1032,7 @@ impl PreparedReader {
             let mut rows = Vec::new();
             let mut cost = 0;
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
+                let batch = self.visible_batch(batch)?;
                 cost += batch.num_rows();
                 if cost > self.namespace.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);
@@ -963,11 +1046,26 @@ impl PreparedReader {
                 #[cfg(test)]
                 self.test_hooks.filter_scan.wait_once().await;
                 if !rows.is_empty() {
+                    if let Some(sources) = &mut sources {
+                        let ids = strings(&batch, "source_id")?;
+                        for &row in &rows {
+                            let id = ids.value(row);
+                            if !sources.last_read_at.contains_key(id) {
+                                sources.last_read_at.insert(id.to_owned(), None);
+                            }
+                        }
+                    }
                     visit(&batch, &rows)?;
                 }
             }
             telemetry.filter_rows_scanned = cost as u64;
             self.stage(&mut telemetry, "filter_counts", stage, counters);
+            if let Some(sources) = sources {
+                let stage = Instant::now();
+                let counters = self.mirror.counters();
+                self.source_reads(sources).await?;
+                self.stage(&mut telemetry, "source_reads", stage, counters);
+            }
             Ok(self.metadata(telemetry))
         }
         .await;
@@ -1006,8 +1104,14 @@ impl PreparedReader {
         let mut attributes = BTreeMap::<String, BTreeMap<String, u64>>::new();
         let mut attributes_truncated = false;
         let columns = ["project", "source_type", "author", "attributes"];
+        let mut sources = args.include_sources.unwrap_or(false).then(|| SourceReads {
+            last_read_at: BTreeMap::new(),
+            note:
+                "Not listed can mean not connected or not allowed. Empty sources are also omitted."
+                    .into(),
+        });
         let metadata = self
-            .scan_documents(None, &columns, |batch, rows| {
+            .scan_documents(None, &columns, sources.as_mut(), |batch, rows| {
                 for (map, column) in counts.iter_mut().zip(columns) {
                     let values = strings(batch, column)?;
                     for &row in rows {
@@ -1086,6 +1190,7 @@ impl PreparedReader {
                 .map(|(key, map)| (key, values(map)))
                 .collect(),
             attributes_truncated,
+            sources,
             metadata,
         })
     }
