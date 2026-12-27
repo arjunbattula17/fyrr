@@ -87,7 +87,7 @@ def graph(monkeypatch):
             if isinstance(view, dict):
                 return self.send_json(200, view)
             if view == "limited":
-                page = [EVENT | {"body": {"contentType": "text", "content": ""}}]
+                page = [EVENT | {"body": graph_object("itemBody", contentType="text", content="")}]
             elif view == "private":
                 page = [EVENT | {"sensitivity": "private"}]
             elif view in ("v1", "v2"):
@@ -132,11 +132,13 @@ def test_calendar_view(graph):
             "id": "e1",
             "type": "exception",
             "subject": None,
-            "location": {"displayName": " Zlín 東京 "},
+            "location": graph_object("location", displayName=" Zlín 東京 "),
             "isAllDay": True,
             "start": midnight("2026-03-02"),
             "end": midnight("2026-03-03"),
-            "body": {"contentType": "html", "content": "<p>Ré<b>sumé</b> 🦊 &amp; 東京</p>"},
+            "body": graph_object(
+                "itemBody", contentType="html", content="<p>Ré<b>sumé</b> 🦊 &amp; 東京</p>"
+            ),
         }
     )
     first, second = run("content")["changes"]
@@ -158,7 +160,7 @@ def test_calendar_view(graph):
     )
     listing = run("reconcile")
     assert listing["complete"] and listing["root_ids"] == roots
-    items[0] = EVENT | {"end": {"dateTime": "2026-03-01T00:00:00.0000001", "timeZone": "UTC"}}
+    items[0] = EVENT | {"end": {**EVENT["end"], "dateTime": "2026-03-01T00:00:00.0000001"}}
     updated = run("content")["changes"][0]
     assert "00:00:00.0000001Z" in updated["sections"][0]["text"]
     assert updated["source_revision"] != first["source_revision"]

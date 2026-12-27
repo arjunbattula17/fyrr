@@ -89,7 +89,7 @@ def _event(item: dict, scope: Scope, start: str, end: str) -> Document | None:
             span += "\nAll day"
         if place.strip():
             span += "\n" + place.strip()
-        if content := content if body.get("contentType") == "text" else text(content):
+        if content := text(content) if body.get("contentType") == "html" else content:
             span += "\n\n" + content
     return _Event(
         change_key=key or "",

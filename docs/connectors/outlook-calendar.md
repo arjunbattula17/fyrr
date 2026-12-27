@@ -90,7 +90,7 @@ Microsoft Graph may leave out details of an event. The other events keep syncing
 | Missing | Result |
 | --- | --- |
 | Subject, text, location, event type or the all-day mark | The event is indexed without it. |
-| Text format | The text is read as HTML. |
+| Text format | The text is read as plain text. |
 | Link, version, start or end | The event goes into [quarantine](../architecture.md#terms). |
 | Sensitivity, or whether it is cancelled or a draft | Nobody finds the event, and its indexed copy is removed. |
 

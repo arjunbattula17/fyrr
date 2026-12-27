@@ -431,7 +431,7 @@ def test_outlook_calendar_optional_fields(calendar_graph, subtests, answers):
             {**event, **outside, "webLink": None},
         ]
     }
-    html = {**oc.EVENT["body"], "content": "<!--x-->a &lt; b", "contentType": None}
+    plain = {**oc.EVENT["body"], "content": "Ask <eva@example.org> if a<b", "contentType": None}
     known = {f"outlook-calendar:{oc.OWNER}:AAMk+/A=:{key}": "old" for key in ("E1", "E2", "E3")}
     batches = scan("outlook-calendar", settings, oc.SCOPE, known).content(None)
     changes = [row for batch in batches for row in batch.changes.to_pylist()]
@@ -440,9 +440,9 @@ def test_outlook_calendar_optional_fields(calendar_graph, subtests, answers):
         "E2": "upsert",
         "E3": "delete",
     }
-    views["primary"] = {"value": [{**oc.EVENT, "body": html}]}
+    views["primary"] = {"value": [{**oc.EVENT, "body": plain}]}
     [row] = run("content")["changes"]
-    assert row["sections"][0]["text"].endswith("\n\na < b")
+    assert row["sections"][0]["text"].endswith("\n\nAsk <eva@example.org> if a<b")
 
 
 @pytest.mark.usefixtures("answers")
