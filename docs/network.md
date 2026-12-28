@@ -43,7 +43,7 @@ Only allow the hosts of the sources you configure.
 
 | Worker | Destination | Request data in addition to authentication | Setting |
 | --- | --- | --- | --- |
-| GitHub, GitLab, Bitbucket | `api.github.com`, `gitlab.com`, `api.bitbucket.org` | Installation token exchange for GitHub, repositories, projects, refs, paths, issue and review IDs | `api_endpoint` |
+| GitHub, GitLab, Bitbucket, Gitea, Forgejo | `api.github.com`, `gitlab.com`, `api.bitbucket.org`, `gitea.com`, `codeberg.org` | Installation token exchange for GitHub, repositories, projects, refs, paths, issue and review IDs | `api_endpoint` |
 | Azure DevOps | `dev.azure.com` | Organization, project, work item IDs, wiki and repository IDs and paths | `api_endpoint` with a PAT |
 | [Azure DevOps app](connectors/azure-devops.md#renew-the-content-token) (needs v0.3.0) | `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` | Tenant ID, client ID, client secret and Azure DevOps scope | `app`, default API origin only |
 | Jira Cloud, Confluence Cloud | `api.atlassian.com`, also the Jira site for site requests | Cloud, project, issue, space, page and user IDs | `api_endpoint`, `cloud_id`, `site_url` |

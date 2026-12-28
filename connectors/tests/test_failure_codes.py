@@ -73,6 +73,22 @@ COMPOSED = {
         for code in ("doctype", "xml_invalid", "xml_limit")
     ),
     *(
+        f"{provider}_{code}"
+        for provider in ("forgejo", "gitea")
+        for code in (
+            "blob_invalid",
+            "branch_invalid",
+            "branch_unstable",
+            "identity_invalid",
+            "paging_invalid",
+            "parent_mismatch",
+            "response_invalid",
+            "timestamp_invalid",
+            "tree_incomplete",
+            "tree_invalid",
+        )
+    ),
+    *(
         f"servicenow_{table}_invalid"
         for table in ("article", "incident", "sys_journal_field", "sys_user")
     ),
