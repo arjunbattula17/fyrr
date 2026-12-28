@@ -277,6 +277,12 @@ The *serving head* is the object that names the served publication. The *content
 describes the files of that publication. [Terms](architecture.md#terms) explains the
 others.
 
+**API key limits (needs v0.3.0).** Upgrade readers and writers before adding
+[`expires_at` or `sources`](identity.md#identityapi_keys). Only a deployment with
+such keys uses `api-keys.json` 1.1. It puts them in `limited_keys`. A 0.2.1 process
+using its old configuration refuses those keys and still accepts ordinary keys.
+Removing the last limit and publishing again restores 1.0. No namespace changes.
+
 ### Namespace formats
 
 Readers from v0.3.0 can open two formats. Existing namespaces keep their format and
@@ -336,9 +342,15 @@ should read it:
 
 Before downgrading from v0.3.0, let the new writer publish pending batches.
 An older writer cannot read a batch with the quarantine reason
-`embedding_text_refused`. It reports `envelope=unreadable` and lists the source in
+`embedding_text_refused`, `pre_index_skipped` or `pre_index_failed`. It reports `envelope=unreadable` and lists the source in
 [`blocked_sources`](blocked-sources.md#blocked-sources). Run the new writer to
 publish the batch and unblock the source.
+
+[Masking text](configuration.md#mask-text-before-indexing-needs-v030) writes
+a 2.1 content cursor and 6.1 batches. A writer that supports only 2.0 cursors
+cannot resume that source while masking is active. After removing the setting,
+finish a content sync with the new writer to restore the 2.0 cursor and
+publish all pending batches before downgrading.
 
 ### Refusal codes
 

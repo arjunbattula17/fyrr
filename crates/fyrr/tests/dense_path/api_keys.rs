@@ -244,7 +244,10 @@ async fn roles_are_isolated_without_oidc() {
         &["incremental", "--kind", "content", "--kind", "permissions"],
     );
     let one = Key::new("nm-one-q7x", "FYRR_TEST_API_KEY_ONE", 11, "usr:u1");
-    let two = Key::new("nm-two-q7x", "FYRR_TEST_API_KEY_TWO", 12, "usr:u2");
+    let two = Key {
+        extra: "readers=['usr:u2','grp:allow']".into(),
+        ..Key::new("nm-two-q7x", "FYRR_TEST_API_KEY_TWO", 12, "")
+    };
     let keys = [&one, &two];
     let published = deployment.publish(&keys, &keys, "");
     assert!(published.status.success(), "{}", report(&published));
@@ -455,6 +458,75 @@ async fn roles_are_isolated_without_oidc() {
         .call(&rotated.secret, 10, "fetch", json!({"cursor":cursor}))
         .await;
     assert_eq!(old["structuredContent"]["code"], "stale_cursor", "{old}");
+
+    // Change only the deployment grant. A warm mask and an old cursor
+    // must not carry the previous access across a change of sources.
+    let limited = Key {
+        extra: "sources=['handbook','github']".into(),
+        ..rotated
+    };
+    let fixed = json!({"source_id":"allowed", "root_id":"0.txt"});
+    let visible = reader.call(&two.secret, 11, "fetch", fixed.clone()).await;
+    assert_eq!(
+        super::mcp::body(visible)["documents"][0]["root_id"],
+        "0.txt"
+    );
+    let narrowed = Key {
+        extra: format!("{}\nsources=['incremental']", two.extra),
+        ..two
+    };
+    let output = deployment.keys(&[&limited, &narrowed]);
+    assert!(output.status.success(), "{}", report(&output));
+    reader.refresh().await;
+    let token = &limited.secret;
+    assert!(roots(&reader.call(token, 11, "search", search()).await).is_empty());
+    let call = async |name, args| super::mcp::body(reader.call(token, 12, name, args).await);
+    let document = &page["structuredContent"]["documents"][0];
+    let record = &document["records"][0];
+    let window = json!({"source_id":"incremental","root_id":document["root_id"],
+        "window":{"record_id":record["record_id"],"revision":record["revision"],"start":0,"end":7}});
+    for args in [
+        fetch(deployment.doc(1)),
+        json!({"cursor":own}),
+        json!({"uri":document["source_uri"]}),
+        window,
+    ] {
+        assert_eq!(call("fetch", args).await["documents"], json!([]));
+    }
+    assert_eq!(
+        call("list_filters", json!({})).await["source_types"]["values"],
+        json!([])
+    );
+    let count = json!({"aggregations":[{"op":"count"}]});
+    assert_eq!(call("aggregate", count).await["groups"][0]["values"][0], 0);
+    let token = &narrowed.secret;
+    let hits = reader
+        .call(
+            token,
+            13,
+            "search",
+            json!({"query":"fixture query","sources":["incremental","allowed"]}),
+        )
+        .await;
+    assert_eq!(roots(&hits), [deployment.doc(2)]);
+    let call = async |name, args| super::mcp::body(reader.call(token, 14, name, args).await);
+    assert_eq!(call("fetch", fixed).await["documents"], json!([]));
+    assert_eq!(
+        call("list_filters", json!({})).await["source_types"]["values"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, total) = reader
+        .post(
+            token,
+            &format!("{ns}/aggregate"),
+            &json!({"aggregations":[{"op":"count"}]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(total["groups"][0]["values"][0], 1);
     reader.stop().await;
 }
 
@@ -614,6 +686,204 @@ async fn bad_secret_does_not_block_revocation() {
     assert_eq!(identity(&deployment.commit).await.0, generation);
 }
 
+async fn audit(deployment: &Deployment, key: &Key, team: &fyrr_core::directory::DirectorySnapshot) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = &deployment.root;
+    let log = root.join("audit log.jsonl");
+    let issuer = &deployment.issuer;
+    let config = fyrr_core::config::load(&deployment.commit).unwrap().config;
+    let hash = fyrr_storage::api_key_deployment_hash(&config, &key.secret).unwrap();
+    let first = issuer.token("subject-1", json!({}), json!({}));
+    let second = issuer.token("subject-2", json!({}), json!({}));
+    let one = &team.users[1].subjects[0];
+    let two = &team.users[2].subjects[0];
+    let ns = &deployment.namespace;
+    let doc = |i| json!({"source_id":"incremental","root_id":deployment.doc(i)});
+    let timeout = Duration::from_secs(10);
+    let poll = Duration::from_millis(20);
+    for (destination, queries) in [
+        (log.as_path(), ""),
+        (&log, "audit_queries=true"),
+        (root.as_ref(), ""),
+    ] {
+        let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics = reserve.local_addr().unwrap();
+        drop(reserve);
+        let mut reader = Reader::start_appended(&deployment.worker, root, |address, base| {
+            format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n\
+                [reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n\
+                user_requests_per_minute=2\naudit_log='{1}'\n{queries}\n", issuer.url,destination.display())
+        }).await;
+        assert_eq!(path_query(&reader, &first, ns).await.0, 200);
+        let scrape = async || {
+            let url = format!("http://{metrics}/metrics");
+            reader
+                .client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        };
+        if destination != log {
+            wait_until_async("a dropped line", timeout, poll, async || {
+                let lost = scrape()
+                    .await
+                    .contains("fyrr_reader_audit_dropped_total 1\n");
+                lost.then_some(()).ok_or(())
+            })
+            .await;
+            reader.stop().await;
+            let warning = reader.stderr_text();
+            assert_eq!(warning.matches("cannot open reader audit log").count(), 1);
+            assert!(!warning.contains(destination.to_str().unwrap()));
+            continue;
+        }
+        let expected = json!([
+            ["json", "search", one, 200, [doc(1)]],
+            ["mcp", "search", two, 200, [doc(2)]],
+            ["json", "search", null, 401, []],
+            ["mcp", "unknown", null, 401, []],
+            ["json", "search", two, 403, []],
+            ["mcp", "search", one, 200, []],
+            ["json", "search", one, 429, []],
+            ["json", "fetch", hash, 200, [doc(1)]],
+            ["chatgpt", "search", hash, 200, [doc(1)]],
+        ]);
+        if queries.is_empty() {
+            let hits = reader.call(&second, 1, "search", search()).await;
+            assert_eq!(roots(&hits), [deployment.doc(2)]);
+            assert_eq!(path_query(&reader, &secret(99), ns).await.0, 401);
+            assert_eq!(refusal(&reader, &secret(99)).await.0, 401);
+            let url = format!("{}/v1/namespaces/{ns}/query", reader.base);
+            let admin = json!({"query":"fixture query","diagnostics":true});
+            let response = reader
+                .client
+                .post(url)
+                .bearer_auth(&second)
+                .json(&admin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403);
+            let empty = json!({"query":"fixture query","projects":["absent"]});
+            assert!(roots(&reader.call(&first, 2, "search", empty).await).is_empty());
+            assert_eq!(path_query(&reader, &first, ns).await.0, 429);
+            let url = format!("{}/v1/namespaces/{ns}/fetch", reader.base);
+            let response = reader
+                .client
+                .post(url)
+                .bearer_auth(&key.secret)
+                .json(&json!({"documents":[doc(1),doc(2)]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let params = json!({"name":"search","arguments":{"query":"fixture query"}});
+            let response = reader
+                .rpc_at("/mcp/chatgpt", &key.secret, 3, "tools/call", params)
+                .await;
+            assert_eq!(response.status(), 200);
+        }
+        let expected = expected.as_array().unwrap();
+        let count = expected.len() + usize::from(!queries.is_empty());
+        let lines = wait_until("audit lines", timeout, poll, || {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            (text.matches('\n').count() >= count)
+                .then_some(text)
+                .ok_or(())
+        });
+        let mut diagnostics = scrape().await;
+        reader.stop().await;
+        diagnostics.push_str(&reader.stderr_text());
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        for marker in [
+            &first,
+            &second,
+            &key.secret,
+            key.name,
+            "fixture document",
+            "http-1@example.test",
+        ] {
+            assert!(!lines.contains(marker) && !diagnostics.contains(marker));
+        }
+        for marker in ["fixture query", &hash, one, two, &deployment.doc(1)] {
+            assert!(!diagnostics.contains(marker));
+        }
+        let rows: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), count);
+        if !queries.is_empty() {
+            assert_eq!(rows[expected.len()]["queries"], json!(["fixture query"]));
+            continue;
+        }
+        assert!(!lines.contains("fixture query"));
+        for (row, want) in rows.iter().zip(expected) {
+            let time = row["time"].as_str().unwrap();
+            assert!(time.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(time).is_ok());
+            assert!(row["duration_ms"].is_u64());
+            let actual = json!([
+                row["client"],
+                row["tool"],
+                row["principal"],
+                row["status"],
+                row["documents"]
+            ]);
+            assert_eq!(&actual, want);
+            let hits = want[4].as_array().unwrap().len();
+            assert_eq!(row["hits"], hits);
+            let sources = if hits == 0 {
+                json!([])
+            } else {
+                json!(["incremental"])
+            };
+            assert_eq!(row["sources"], sources);
+        }
+    }
+    let people = root.join("people");
+    std::fs::write(&people, "http-1@example.test\nhttp-2@example.test\n").unwrap();
+    let command = |args: &[&str]| {
+        writer(&deployment.commit, &[key])
+            .args(["writer", "audit"])
+            .arg(&log)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let lookup = |args: &[&str]| {
+        let out = command(args);
+        assert!(out.status.success(), "{}", report(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let id = deployment.doc(1);
+    let found = lookup(&["--document", &id, "--people", people.to_str().unwrap()]);
+    assert!(
+        found.contains(key.name)
+            && found.contains("http-1@example.test")
+            && !found.contains("http-2@example.test")
+    );
+    let then = "2000-01-01T00:00:00Z";
+    let found = lookup(&["--person", "http-2@example.test", "--since", then]);
+    assert!(found.contains(&deployment.doc(2)) && !found.contains(&id));
+    assert!(lookup(&["--document", &id, "--until", then]).is_empty());
+    assert!(lookup(&["--person", &key.name.to_uppercase()]).contains(&id));
+    assert!(lookup(&["--person", "http-3@example.test"]).is_empty());
+    for name in ["", "unknown@example.test"] {
+        let out = command(&["--person", name]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("person or API key"));
+    }
+    for flag in ["--source", "--people"] {
+        let out = command(&["--person", key.name, flag, people.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
 #[tokio::test]
 #[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]
 async fn oidc_and_keys_coexist() {
@@ -670,6 +940,8 @@ async fn oidc_and_keys_coexist() {
         .unwrap();
     assert_eq!(metadata.status(), 200);
     reader.stop().await;
+
+    audit(&deployment, &key, &team).await;
 
     // Twenty people share one published group. Use the shipped admission
     // cache and leave both request limits out of the reader configuration.
