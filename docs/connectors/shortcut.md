@@ -83,7 +83,8 @@ If an item with its comments is too large, it goes into
   or whether it is archived or deleted. Nothing is deleted then. If somebody deletes,
   archives or edits an item during the read, this sync can fail too, and the next one
   picks it up.
-- Shortcut allows 200 requests per minute. The connector waits when it reaches the limit.
+- Shortcut limits the requests per minute of each token and of all tokens of one member.
+  The connector waits when it reaches a limit.
 - The [common limits](README.md#what-every-connector-does) apply. A page of 100 items
   whose answer is too large fails the sync.
 
